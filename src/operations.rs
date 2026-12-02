@@ -521,7 +521,7 @@ fn validate(field: Field, value: &Value) -> Result<(), String> {
             .ok_or_else(|| "Flags must be true or false".into()),
         Field::Mris => validate_mris(value),
         Field::Day => match bounded(10)? {
-            day if chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok() => Ok(()),
+            day if parse_day(day).is_some() => Ok(()),
             _ => Err("Dates must use YYYY-MM-DD".into()),
         },
         Field::Time => epoch_millis(bounded(40)?)
@@ -567,13 +567,34 @@ fn validate_mris(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_day(value: &str) -> Option<jiff::civil::Date> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4]
+            .iter()
+            .chain(&bytes[5..7])
+            .chain(&bytes[8..10])
+            .all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
 /// Milliseconds since the epoch for `YYYY-MM-DD` (UTC midnight) or an RFC 3339 time.
 pub(crate) fn epoch_millis(value: &str) -> Option<i64> {
-    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Some(time.timestamp_millis());
+    if !value.contains('[')
+        && let Ok(time) = value.parse::<jiff::Timestamp>()
+    {
+        return Some(time.as_millisecond());
     }
-    let day = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    Some(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis())
+    let day = parse_day(value)?;
+    jiff::tz::Offset::UTC
+        .to_timestamp(day.at(0, 0, 0, 0))
+        .ok()
+        .map(jiff::Timestamp::as_millisecond)
 }
 
 /// A lower-case user ID from `8:orgid:<id>` or `<id>`.

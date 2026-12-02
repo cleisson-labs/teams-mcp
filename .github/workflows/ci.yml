@@ -14,17 +14,17 @@ concurrency:
 
 jobs:
   security:
-    uses: cleisson-labs/.github/.github/workflows/security.yml@03f53ed9e71b2741c683c448a538f7a7b8aa1786 # v1.0.0
+    uses: cleisson-labs/.github/.github/workflows/security.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
 
   docs:
-    uses: cleisson-labs/.github/.github/workflows/docs.yml@03f53ed9e71b2741c683c448a538f7a7b8aa1786 # v1.0.0
+    uses: cleisson-labs/.github/.github/workflows/docs.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
 
   rust:
     strategy:
       fail-fast: false
       matrix:
         platform: [linux, macos]
-    uses: cleisson-labs/.github/.github/workflows/rust.yml@03f53ed9e71b2741c683c448a538f7a7b8aa1786 # v1.0.0
+    uses: cleisson-labs/.github/.github/workflows/rust.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
     with:
       platform: ${{ matrix.platform }}
       msrv: ${{ matrix.platform == 'linux' && '1.89.0' || '' }}
@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [linux, macos]
-    uses: cleisson-labs/.github/.github/workflows/node.yml@03f53ed9e71b2741c683c448a538f7a7b8aa1786 # v1.0.0
+    uses: cleisson-labs/.github/.github/workflows/node.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
     with:
       platform: ${{ matrix.platform }}
       test-files: tests/bridge.cjs
@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [linux, macos]
-    uses: cleisson-labs/.github/.github/workflows/python.yml@03f53ed9e71b2741c683c448a538f7a7b8aa1786 # v1.0.0
+    uses: cleisson-labs/.github/.github/workflows/python.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
     with:
       platform: ${{ matrix.platform }}
 
@@ -135,7 +135,7 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: cleisson-labs/.github/.github/workflows/codeql.yml@03f53ed9e71b2741c683c448a538f7a7b8aa1786 # v1.0.0
+    uses: cleisson-labs/.github/.github/workflows/codeql.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
     with:
       language: ${{ matrix.language }}
 

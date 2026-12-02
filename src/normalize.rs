@@ -64,12 +64,10 @@ fn mri(value: &str) -> &str {
         .map_or(value, |(_, mri)| mri)
 }
 fn arrival(message: &Value) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(first_text(
-        message,
-        &["originalarrivaltime", "composetime"],
-    ))
-    .ok()
-    .map(|time| time.timestamp_millis())
+    first_text(message, &["originalarrivaltime", "composetime"])
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(jiff::Timestamp::as_millisecond)
 }
 /// A batch item's data when its request succeeded.
 fn batch_data(item: Option<&Value>) -> Option<&Value> {
@@ -173,8 +171,8 @@ fn search_item(item: &Value) -> Value {
 }
 
 fn search_message_id(source: &Value, timestamp: &str) -> String {
-    if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(timestamp) {
-        return timestamp.timestamp_millis().to_string();
+    if let Ok(timestamp) = timestamp.parse::<jiff::Timestamp>() {
+        return timestamp.as_millisecond().to_string();
     }
     first_text(
         source,
@@ -633,9 +631,10 @@ pub fn contacts(
             let mri = format!("8:orgid:{id}");
             let person = known.get(&mri).copied().unwrap_or(&Value::Null);
             let name = first_text(person, &["displayName"]);
-            let time = chrono::DateTime::from_timestamp_millis(contact.last)
-                .filter(|_| contact.last > 0)
-                .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let time = (contact.last > 0)
+                .then(|| jiff::Timestamp::from_second(contact.last / 1000).ok())
+                .flatten()
+                .map(|time| time.to_string());
             json!({"mri":mri,"displayName":if name.is_empty() { contact.name.as_str() } else { name },
                 "email":person.get("email").or_else(||person.get("userPrincipalName")),"lastInteraction":time})
         })
