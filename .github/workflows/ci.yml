@@ -72,8 +72,24 @@ jobs:
       - name: Check formatting on changed JavaScript lines
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: >-
-          git clang-format-18 --binary clang-format-18 --style '{BasedOnStyle: Google, ColumnLimit: 100}' --extensions js,cjs --diff "$BASE" "$GITHUB_SHA"
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/clang-format-js"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          for arg in "$@"; do
+            if [[ "$arg" == -assume-filename=*.cjs || "$arg" == --assume-filename=*.cjs ]]; then
+              args+=("${arg%.cjs}.js")
+            else
+              args+=("$arg")
+            fi
+          done
+          exec clang-format-18 "${args[@]}"
+          EOF
+          chmod +x "$RUNNER_TEMP/clang-format-js"
+          git clang-format-18 --binary "$RUNNER_TEMP/clang-format-js" \
+            --style '{BasedOnStyle: Google, ColumnLimit: 100}' \
+            --extensions js,cjs --diff "$BASE" "$GITHUB_SHA"
       - name: Identify release changes
         id: release
         env:
