@@ -595,6 +595,27 @@ async fn startup_sigterm_allows_owned_browser_to_clean_its_lock_before_restart()
     }
 }
 
+#[tokio::test]
+#[cfg(unix)]
+async fn active_request_prevents_idle_stop_and_freeze() {
+    let fixture = Fixture::new(true);
+    let mut call = fixture.command();
+    call.arg("--status")
+        .env("TEAMS_BROWSER_IDLE_SECS", "10")
+        .env("TEAMS_BROWSER_FREEZE_SECS", "5");
+    assert_eq!(output(call).await["error"]["code"], "ACCESS_DENIED");
+    let guard = managed::request_guard(&fixture.config()).await.unwrap();
+    assert!(guard.is_some());
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let mut status = fixture.command();
+    status.args(["auth", "status"]);
+    let status = output(status).await;
+    assert_eq!(status["browser"]["state"], "running");
+    assert_eq!(status["browser"]["frozen"], false);
+    drop(guard);
+    managed::stop(&fixture.config()).await.unwrap();
+}
+
 // Executed as a separate process by fake-chrome; ordinary test runs do no work here.
 #[tokio::test]
 async fn fake_browser_process_fixture() {

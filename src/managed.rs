@@ -486,8 +486,12 @@ async fn supervise(
             }
         }
         if last_use.elapsed() >= idle {
-            log_event(profile, config.log, "idle-stop");
-            break;
+            if activity::in_progress(profile).unwrap_or(false) {
+                last_use = Instant::now();
+            } else {
+                log_event(profile, config.log, "idle-stop");
+                break;
+            }
         }
         if let Some(after) = freeze_after
             && !freezer.frozen
@@ -496,21 +500,25 @@ async fn supervise(
             // Recheck activity immediately before freezing; clients also re-activate while running.
             && modified(&profile.join(HEARTBEAT)) == seen
         {
-            match freezer
-                .freeze(&state.endpoint, config.target_id.as_deref())
-                .await
-            {
-                Ok(()) => {
-                    let _ = write_private(&profile.join(FROZEN), state.nonce.as_bytes());
-                    log_event(profile, config.log, "frozen");
-                }
-                Err(error) => {
-                    retry_freeze = Instant::now() + Duration::from_secs(30);
-                    log_event(
-                        profile,
-                        config.log,
-                        &format!("freeze-skipped code={}", error.code),
-                    );
+            if activity::in_progress(profile).unwrap_or(false) {
+                last_use = Instant::now();
+            } else {
+                match freezer
+                    .freeze(&state.endpoint, config.target_id.as_deref())
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = write_private(&profile.join(FROZEN), state.nonce.as_bytes());
+                        log_event(profile, config.log, "frozen");
+                    }
+                    Err(error) => {
+                        retry_freeze = Instant::now() + Duration::from_secs(30);
+                        log_event(
+                            profile,
+                            config.log,
+                            &format!("freeze-skipped code={}", error.code),
+                        );
+                    }
                 }
             }
         }
