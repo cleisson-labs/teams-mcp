@@ -78,3 +78,48 @@ pub(super) fn setup_pending(path: &Path) -> Result<bool, Failure> {
         Err(_) => Err(failure("BROWSER_STATE_INVALID")),
     }
 }
+
+pub(super) fn in_progress(path: &Path) -> Result<bool, Failure> {
+    let guard = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.join(ACTIVITY))
+    {
+        Ok(guard) => guard,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(failure("BROWSER_STATE_INVALID")),
+    };
+    match guard.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(_) => Err(failure("BROWSER_STATE_INVALID")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AuthSource;
+
+    #[tokio::test]
+    async fn in_progress_tracks_active_request_guards() {
+        let dir = std::env::temp_dir().join(format!("teams-activity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(!in_progress(&dir).unwrap());
+        let config = Config {
+            auth_source: AuthSource::Headless,
+            browser_profile: Some(dir.clone()),
+            ..Default::default()
+        };
+        let guard = request_guard(&config).await.unwrap().unwrap();
+        assert!(in_progress(&dir).unwrap());
+        drop(guard);
+        assert!(!in_progress(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -355,8 +355,13 @@ impl Browser {
 
     async fn evaluate_managed(&self, cdp: &Arc<Cdp>, input: Value) -> Result<Value, Failure> {
         let deadline = Instant::now() + READINESS_WAIT;
+        let mut last_keepalive = Instant::now();
         let mut reloaded = false;
         loop {
+            if last_keepalive.elapsed() >= LEASE_INTERVAL {
+                let _ = crate::managed::keepalive(&self.config);
+                last_keepalive = Instant::now();
+            }
             let targets = cdp.call("Target.getTargets", json!({}), None).await?;
             let target = match select_target(&targets, self.config.target_id.as_deref()) {
                 Ok(target) => target,
