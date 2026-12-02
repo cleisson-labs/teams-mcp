@@ -437,15 +437,26 @@ fn search_filters_compile_to_validated_kql_and_results_are_linkable() {
     let body = operation.requests()[0].body.clone().unwrap();
     assert_eq!(
         body["entityRequests"][0]["query"]["queryString"],
-        "budget AND from:\"Example Person\" AND sent>=2026-10-01 AND sent<=2026-11-01 AND NOT (isClientSoftDeleted:TRUE)"
+        "(budget) AND from:\"Example Person\" AND sent>=2026-10-01 AND sent<=2026-11-01 AND NOT (isClientSoftDeleted:TRUE)"
     );
     assert_eq!(
         body["entityRequests"][0]["query"]["displayQueryString"],
         "budget"
     );
+    let or_query = Operation::parse(
+        "teams_search",
+        json!({"query":"deploy OR rollback","sender":"Example Person"}),
+    )
+    .unwrap();
+    assert_eq!(
+        or_query.requests()[0].body.as_ref().unwrap()["entityRequests"][0]["query"]["queryString"],
+        "(deploy OR rollback) AND from:\"Example Person\" AND NOT (isClientSoftDeleted:TRUE)"
+    );
     for args in [
         json!({"query":"q","sender":"x\" OR y"}),
         json!({"query":"q","after":"2026/10/01"}),
+        json!({"query":"q","after":"2026-1-1"}),
+        json!({"query":"q","after":"2026-W01-1"}),
     ] {
         assert!(Operation::parse("teams_search", args).is_err());
     }
@@ -616,7 +627,102 @@ fn frequent_contacts_rank_recent_conversations_then_resolve_names_in_one_request
         .unwrap();
     assert_eq!(result["contacts"][0]["displayName"], "Close Colleague");
     assert_eq!(result["contacts"][0]["email"], "close@example.test");
+    assert_eq!(
+        result["contacts"][0]["lastInteraction"],
+        "2026-11-04T00:00:00Z"
+    );
     assert_eq!(result["contacts"][1]["displayName"], "Other");
+}
+
+#[test]
+fn frequent_contacts_tie_breaking_is_deterministic_across_follow_up_and_finish() {
+    let me = "aaaaaaaa-0000-4000-8000-000000000001";
+    let first = "bbbbbbbb-0000-4000-8000-000000000001";
+    let second = "bbbbbbbb-0000-4000-8000-000000000002";
+    let third = "bbbbbbbb-0000-4000-8000-000000000003";
+    let profile = json!({"id":me,"mri":format!("8:orgid:{me}")});
+    let conversations = json!({"conversations":[
+        {"id":format!("19:{me}_{third}@unq.gbl.spaces"),"lastMessage":{"originalarrivaltime":"2026-11-04T00:00:00Z"}},
+        {"id":format!("19:{me}_{first}@unq.gbl.spaces"),"lastMessage":{"originalarrivaltime":"2026-11-04T00:00:00Z"}},
+        {"id":format!("19:{me}_{second}@unq.gbl.spaces"),"lastMessage":{"originalarrivaltime":"2026-11-04T00:00:00Z"}}
+    ]});
+    let operation = Operation::parse("teams_get_frequent_contacts", json!({"limit":2})).unwrap();
+    let expected = vec![format!("8:orgid:{first}"), format!("8:orgid:{second}")];
+    for _ in 0..8 {
+        let follow = operation
+            .follow_up(std::slice::from_ref(&conversations), &profile)
+            .unwrap();
+        assert_eq!(follow[0].body, Some(json!(expected)));
+        let result = operation
+            .finish(vec![conversations.clone()], &profile)
+            .unwrap();
+        let actual: Vec<_> = result["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["mri"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn cards_property_parses_embedded_json_and_omits_empty_app_names() {
+    let operation = Operation::parse(
+        "teams_get_message",
+        json!({"conversationId":"19:c","messageId":"1"}),
+    )
+    .unwrap();
+    let result = operation
+        .finish(
+            vec![
+                json!({"id":"1","messagetype":"Text","content":"hi","properties":{
+                "cards":"[{\"appName\":\"GitHub\"},{\"appName\":\"\"},{}]"}}),
+            ],
+            &Value::Null,
+        )
+        .unwrap();
+    assert_eq!(result["cards"], json!(["GitHub"]));
+    let empty_only = operation
+        .finish(
+            vec![
+                json!({"id":"1","messagetype":"Text","content":"hi","properties":{
+                "cards":[{"appName":""}]}}),
+            ],
+            &Value::Null,
+        )
+        .unwrap();
+    assert!(empty_only.get("cards").is_none());
+}
+
+#[test]
+fn unread_handles_failed_batches_case_insensitive_mris_and_max_horizon() {
+    let profile = json!({"mri":"8:orgid:AAAA"});
+    let response = json!({"conversations":[
+        {"id":"19:a@thread.v2","properties":{"consumptionhorizon":"100;100;100"},"lastMessage":{"id":"300","from":"8:orgid:other"}},
+        {"id":"19:self@thread.v2","properties":{"consumptionhorizon":"100;100;100"},"lastMessage":{"id":"200","from":"https://x.test/contacts/8:orgid:aaaa"}},
+        {"id":"19:max@thread.v2","properties":{"consumptionhorizon":"18446744073709551615;0;0"},"lastMessage":{"id":"300","from":"8:orgid:other"}}
+    ]});
+    let operation = Operation::parse("teams_get_unread", json!({"includeMessages":true})).unwrap();
+    let follow = operation
+        .follow_up(std::slice::from_ref(&response), &profile)
+        .unwrap();
+    assert_eq!(follow.len(), 1);
+    let failed_batch = json!({"ok":false,"error":{"code":"AUTH_EXPIRED"}});
+    let result = operation
+        .finish(vec![response.clone(), failed_batch], &profile)
+        .unwrap();
+    assert_eq!(result["coverage"]["exactUnreadCountAvailable"], false);
+    assert_eq!(result["unknown"][0]["conversationId"], "19:self@thread.v2");
+
+    let upper_self = json!({"ok":true,"data":{"messages":[
+        {"id":"300","messagetype":"Text","content":"mine","from":"https://x.test/contacts/8:orgid:aaaa"}
+    ]}});
+    let result = operation
+        .finish(vec![response, upper_self], &profile)
+        .unwrap();
+    assert_eq!(result["unreadChats"][0]["unreadCount"], 0);
+    assert_eq!(result["coverage"]["exactUnreadCountAvailable"], true);
 }
 
 #[test]
@@ -651,6 +757,20 @@ fn message_links_are_parsed_only_for_exact_teams_hosts() {
         result["webUrl"],
         "https://teams.microsoft.com/l/message/19%3Aabc%40thread.tacv2/1700000000002?parentMessageId=1700000000001"
     );
+    let special = "https://teams.microsoft.com/l/message/19%3Aa+b&c@thread.v2/1700000000002";
+    let special_op = Operation::parse("teams_open_link", json!({"url":special})).unwrap();
+    assert!(
+        special_op.requests()[0]
+            .path
+            .ends_with("/19%3Aa%2Bb%26c%40thread.v2/messages/1700000000002")
+    );
+    let special_result = special_op
+        .finish(
+            vec![json!({"id":"1700000000002","messagetype":"Text","content":"hi"})],
+            &Value::Null,
+        )
+        .unwrap();
+    assert_eq!(special_result["conversationId"], "19:a+b&c@thread.v2");
     for url in [
         "https://teams.microsoft.com.attacker.test/l/message/19:a/1",
         "http://teams.microsoft.com/l/message/19:a/1",
@@ -658,6 +778,7 @@ fn message_links_are_parsed_only_for_exact_teams_hosts() {
         "https://teams.microsoft.com/l/chat/19:a/1",
         "https://teams.microsoft.com/l/message/../1",
         "https://teams.microsoft.com/l/message/19:a/not-a-number",
+        "https://teams.microsoft.com/l/message/19%ZZ/1",
     ] {
         assert!(
             Operation::parse("teams_open_link", json!({"url":url})).is_err(),

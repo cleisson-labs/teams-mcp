@@ -593,16 +593,17 @@ impl Freezer {
 }
 
 async fn close_owned(config: &Config, profile: &Path, endpoint: &str, child: &mut Child) {
-    let _ = timeout(Duration::from_secs(6), async {
+    let closed = timeout(Duration::from_secs(6), async {
         let cdp = Cdp::connect(endpoint).await?;
         if let Some(limit) = config.cache_limit_mb {
             trim_cache(&cdp, limit, config, profile).await;
         }
         cdp.call("Browser.close", json!({}), None).await
     })
-    .await;
-    if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-        let _ = child.kill().await;
+    .await
+    .is_ok_and(|result| result.is_ok());
+    if !closed || timeout(Duration::from_secs(3), child.wait()).await.is_err() {
+        terminate_owned(child).await;
     }
 }
 

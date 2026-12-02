@@ -222,7 +222,7 @@ impl Operation {
                 self.message_request(self.text("conversationId"), self.text("messageId"))
             }
             "teams_open_link" => {
-                let (conversation, message, _) = parse_link(self.text("url")).unwrap_or_default();
+                let (conversation, message) = parse_link(self.text("url")).unwrap_or_default();
                 self.message_request(&conversation, &message)
             }
             "teams_get_thread" | "teams_get_shared_files" => self.thread_request(),
@@ -273,7 +273,7 @@ impl Operation {
             .take(self.number("maxConversations"))
             .map(|(conversation, read)| {
                 let mut query = message_query(self.number("messageLimit"));
-                query.push(("startTime".into(), (read + 1).to_string()));
+                query.push(("startTime".into(), read.saturating_add(1).to_string()));
                 request(
                     "chat",
                     &format!("{}/messages", conversation_path(conversation)),
@@ -333,8 +333,7 @@ impl Operation {
                 normalize::message(first, self.text("conversationId"), &options, true)
             }
             "teams_open_link" => {
-                let (conversation, _, _) =
-                    parse_link(self.text("url")).ok_or("Invalid Teams link")?;
+                let (conversation, _) = parse_link(self.text("url")).ok_or("Invalid Teams link")?;
                 normalize::message(first, &conversation, &options, true)
             }
             "teams_get_thread" => normalize::thread(
@@ -406,7 +405,7 @@ impl Operation {
                 filters.push_str(&format!(" AND sent{operator}{day}"));
             }
         }
-        let body = json!({"entityRequests":[{"entityType":"Message", "contentSources":["Teams"], "propertySet":"Optimized", "fields":["Extension_SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId_String", "Extension_SkypeSpaces_ConversationPost_Extension_ThreadType_String", "Extension_SkypeSpaces_ConversationPost_Extension_SkypeGroupId_String"], "query":{"queryString":format!("{query}{filters} AND NOT (isClientSoftDeleted:TRUE)"),"displayQueryString":query}, "from":self.number("from"),"size":self.search_size(),"topResultsCount":0}], "scenario":{"Name":"powerbar","Dimensions":[{"DimensionName":"QueryType","DimensionValue":"Messages"},{"DimensionName":"FormFactor","DimensionValue":"general.web.reactSearch"}]},"timezone":"UTC"});
+        let body = json!({"entityRequests":[{"entityType":"Message", "contentSources":["Teams"], "propertySet":"Optimized", "fields":["Extension_SkypeSpaces_ConversationPost_Extension_FromSkypeInternalId_String", "Extension_SkypeSpaces_ConversationPost_Extension_ThreadType_String", "Extension_SkypeSpaces_ConversationPost_Extension_SkypeGroupId_String"], "query":{"queryString":format!("({query}){filters} AND NOT (isClientSoftDeleted:TRUE)"),"displayQueryString":query}, "from":self.number("from"),"size":self.search_size(),"topResultsCount":0}], "scenario":{"Name":"powerbar","Dimensions":[{"DimensionName":"QueryType","DimensionValue":"Messages"},{"DimensionName":"FormFactor","DimensionValue":"general.web.reactSearch"}]},"timezone":"UTC"});
         request(
             "substrate",
             "/searchservice/api/v2/query",
@@ -611,8 +610,8 @@ pub(crate) fn person_id(value: &str) -> Option<String> {
     valid.then(|| id.to_ascii_lowercase())
 }
 
-/// Conversation ID, message ID and optional parent message ID from a Teams message link.
-pub(crate) fn parse_link(value: &str) -> Option<(String, String, Option<String>)> {
+/// Conversation ID and message ID from a Teams message link.
+pub(crate) fn parse_link(value: &str) -> Option<(String, String)> {
     let url = url::Url::parse(value).ok()?;
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -629,10 +628,7 @@ pub(crate) fn parse_link(value: &str) -> Option<(String, String, Option<String>)
     if segments.next()? != "l" || segments.next()? != "message" {
         return None;
     }
-    let conversation = url::form_urlencoded::parse(format!("c={}", segments.next()?).as_bytes())
-        .next()?
-        .1
-        .into_owned();
+    let conversation = decode_path_segment(segments.next()?)?;
     let message = segments.next()?.to_owned();
     let usable = |text: &str| {
         !text.is_empty()
@@ -644,14 +640,25 @@ pub(crate) fn parse_link(value: &str) -> Option<(String, String, Option<String>)
     {
         return None;
     }
-    let parent = url
-        .query_pairs()
-        .find(|(key, _)| key == "parentMessageId")
-        .map(|(_, value)| value.into_owned())
-        .filter(|parent| {
-            !parent.is_empty() && parent.bytes().all(|b| b.is_ascii_digit()) && *parent != message
-        });
-    Some((conversation, message, parent))
+    Some((conversation, message))
+}
+
+fn decode_path_segment(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hi = (bytes.get(index + 1).copied()? as char).to_digit(16)?;
+            let lo = (bytes.get(index + 2).copied()? as char).to_digit(16)?;
+            decoded.push(((hi << 4) | lo) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 fn request(

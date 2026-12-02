@@ -6,14 +6,21 @@
 //! the browser. Requests use the same allowlist, origin checks and size limits as the
 //! in-page bridge.
 
-use crate::{error::Failure, operations::ApiRequest};
+use crate::{
+    cdp::{Browser, HiddenScope},
+    error::Failure,
+    operations::ApiRequest,
+};
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, Method, StatusCode, header::HeaderMap, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::Mutex, time::sleep};
@@ -54,6 +61,7 @@ impl Secret {
 
 #[derive(Clone, Debug)]
 struct Grant {
+    generation: u64,
     profile: Value,
     spaces: Option<Secret>,
     search: Option<Secret>,
@@ -85,6 +93,7 @@ impl Grant {
 
 #[derive(Clone, Debug)]
 struct Skype {
+    generation: u64,
     secret: Secret,
     regions: Value,
 }
@@ -114,6 +123,8 @@ pub struct Lease {
     endpoints: Endpoints,
     grant: Mutex<Option<Grant>>,
     skype: Mutex<Option<Skype>>,
+    next_generation: AtomicU64,
+    hidden: Option<(Browser, Arc<Mutex<()>>)>,
     timezone: String,
 }
 
@@ -124,17 +135,27 @@ impl Lease {
         Ok(lease)
     }
 
+    pub(crate) fn with_hidden_cleanup(mut self, browser: Browser, gate: Arc<Mutex<()>>) -> Self {
+        self.hidden = Some((browser, gate));
+        self
+    }
+
     pub(crate) fn with(
         mint: Mint,
         endpoints: Endpoints,
         https_only: bool,
     ) -> Result<Self, Failure> {
-        let http = Client::builder()
+        let mut builder = Client::builder()
             .redirect(Policy::none())
             .https_only(https_only)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(15))
-            .user_agent(concat!("teams-mcp/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("teams-mcp/", env!("CARGO_PKG_VERSION")));
+        if !https_only {
+            // Synthetic local HTTP test peers must not route loopback traffic through env proxies.
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .build()
             .map_err(|_| failure("LEASE_UNAVAILABLE", "The HTTPS client could not start."))?;
         Ok(Self {
@@ -144,6 +165,8 @@ impl Lease {
             endpoints,
             grant: Mutex::new(None),
             skype: Mutex::new(None),
+            next_generation: AtomicU64::new(1),
+            hidden: None,
             timezone: local_timezone(),
         })
     }
@@ -209,41 +232,69 @@ impl Lease {
         {
             return Ok(grant.clone());
         }
+        let scope = match &self.hidden {
+            Some((browser, gate)) => Some(HiddenScope::acquire(browser, gate).await),
+            None => None,
+        };
         let started = Instant::now();
-        loop {
-            let grant = parse_grant((self.mint)().await?)?;
-            let fresh = grant.covers(need);
-            if self.log {
-                let expirations = [&grant.spaces, &grant.search, &grant.csa]
-                    .map(|entry| entry.as_ref().map(|value| value.expires_at));
-                eprintln!("{}", lease_diagnostic(expirations, now(), fresh));
+        let result = async {
+            loop {
+                let mut grant = parse_grant((self.mint)().await?)?;
+                grant.generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                let fresh = grant.covers(need);
+                if self.log {
+                    let expirations = [&grant.spaces, &grant.search, &grant.csa]
+                        .map(|entry| entry.as_ref().map(|value| value.expires_at));
+                    eprintln!("{}", lease_diagnostic(expirations, now(), fresh));
+                }
+                if let Some(previous) = current.as_ref()
+                    && previous.profile["id"] != grant.profile["id"]
+                {
+                    // A different identity invalidates everything derived from the old one.
+                    *self.skype.lock().await = None;
+                }
+                *current = Some(grant.clone());
+                // A just-started browser may hold a token about to expire; Teams renews it
+                // shortly after loading, so wait briefly for a fresher one.
+                if fresh || started.elapsed() >= FRESHNESS_WAIT {
+                    return Ok(grant);
+                }
+                sleep(Duration::from_secs(2)).await;
             }
-            if let Some(previous) = current.as_ref()
-                && previous.profile["id"] != grant.profile["id"]
-            {
-                // A different identity invalidates everything derived from the old one.
-                *self.skype.lock().await = None;
-            }
-            *current = Some(grant.clone());
-            // A just-started browser may hold a token about to expire; Teams renews it
-            // shortly after loading, so wait briefly for a fresher one.
-            if fresh || started.elapsed() >= FRESHNESS_WAIT {
-                return Ok(grant);
-            }
-            sleep(Duration::from_secs(2)).await;
+        }
+        .await;
+        if let Some(scope) = scope {
+            scope.release().await;
+        }
+        result
+    }
+
+    async fn invalidate_if(&self, generation: u64) {
+        let mut current = self.grant.lock().await;
+        if current
+            .as_ref()
+            .is_some_and(|grant| grant.generation == generation)
+        {
+            *current = None;
+            *self.skype.lock().await = None;
         }
     }
 
-    async fn invalidate(&self) {
-        *self.grant.lock().await = None;
-        *self.skype.lock().await = None;
+    async fn invalidate_skype_if(&self, generation: u64) {
+        let mut current = self.skype.lock().await;
+        if current
+            .as_ref()
+            .is_some_and(|skype| skype.generation == generation)
+        {
+            *current = None;
+        }
     }
 
     async fn perform(&self, grant: &Grant, request: &ApiRequest) -> Result<Value, Failure> {
         match self.send(grant, request).await {
             Err(error) if error.code == "AUTH_EXPIRED" => {
                 // Teams rejected a leased token early; mint a new lease once and retry.
-                self.invalidate().await;
+                self.invalidate_if(grant.generation).await;
                 let renewed = self.grant(need(request)).await?;
                 self.send(&renewed, request).await
             }
@@ -304,7 +355,9 @@ impl Lease {
         match result {
             Err(error) if error.code == "AUTH_EXPIRED" && !substrate => {
                 // The Skype token may have been revoked before its stated expiry.
-                *self.skype.lock().await = None;
+                if let Some(used) = skype.as_ref() {
+                    self.invalidate_skype_if(used.generation).await;
+                }
                 let renewed = self.skype(grant).await?;
                 self.fetch(method, url, &headers(Some(&renewed)), body.as_ref())
                     .await
@@ -355,6 +408,7 @@ impl Lease {
             .unwrap_or(900)
             .min(86_400);
         let skype = Skype {
+            generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
             secret: Secret {
                 token: token.into(),
                 expires_at: now() + lifetime,
@@ -469,6 +523,7 @@ fn parse_grant(value: Value) -> Result<Grant, Failure> {
         ));
     }
     Ok(Grant {
+        generation: 0,
         profile: value["profile"].clone(),
         spaces: secret("spaces"),
         search: secret("search"),
@@ -516,7 +571,6 @@ pub(crate) fn resolve(
                     "messages",
                     message,
                 ] => segment(id) && segment(message),
-                ["v1", "threads", id, "consumptionhorizons"] => segment(id),
                 _ => false,
             };
             if !allowed {
@@ -1045,6 +1099,7 @@ mod tests {
             ("chat", "/v1/users/ME/conversations/..", "GET"),
             ("chat", "/v1/users/ME/conversations", "POST"),
             ("chat", "/v1/users/other/conversations", "GET"),
+            ("chat", "/v1/threads/19%3Aa/consumptionhorizons", "GET"),
             ("csa", "/api/v1/teams/users/me/other", "GET"),
             ("substrate", "/other", "POST"),
             ("unknown", "/", "GET"),
@@ -1085,6 +1140,85 @@ mod tests {
             lease_diagnostic([Some(1_125), Some(879), None], 1_000, false),
             "teams-mcp: lease minted spacesMin=2 searchMin=-2 channelsMin=-1 fresh=false"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_batch_401_renews_skype_and_grant_only_once() {
+        // 1) Skype token rejected simultaneously by 4 batch requests: only one extra authz call.
+        let origin_slot = Arc::new(StdMutex::new(String::new()));
+        let authz_calls = Arc::new(AtomicUsize::new(0));
+        let (slot, authz) = (origin_slot.clone(), authz_calls.clone());
+        let handler: Handler = Arc::new(move |method, target, head| {
+            let origin = slot.lock().unwrap().clone();
+            if target == "/v1.0/authz" {
+                assert_eq!(method, "POST");
+                let n = authz.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = json!({"tokens":{"skypeToken":format!("skype-{n}"),"expiresIn":3600},
+                    "regionGtms":{"chatServiceAfd":format!("{origin}/api/chatsvc/amer")}});
+                return (200, String::new(), body.to_string());
+            }
+            if head.contains("skypetoken=skype-1") {
+                (401, String::new(), String::new())
+            } else {
+                (200, String::new(), json!({"messages":[]}).to_string())
+            }
+        });
+        let (origin, _) = server(handler).await;
+        *origin_slot.lock().unwrap() = origin.clone();
+        let mints = Arc::new(AtomicUsize::new(0));
+        let lease = lease_with(&origin, vec![grant(3600)], mints.clone());
+        let batch = json!({"action":"batch","requests":[
+            {"service":"chat","path":"/v1/users/ME/conversations/a/messages","method":"GET","query":[],"body":null},
+            {"service":"chat","path":"/v1/users/ME/conversations/b/messages","method":"GET","query":[],"body":null},
+            {"service":"chat","path":"/v1/users/ME/conversations/c/messages","method":"GET","query":[],"body":null},
+            {"service":"chat","path":"/v1/users/ME/conversations/d/messages","method":"GET","query":[],"body":null}
+        ]});
+        let result = lease.evaluate(batch).await.unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(
+            result["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["ok"] == true)
+        );
+        assert_eq!(authz_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mints.load(Ordering::SeqCst), 1);
+
+        // 2) Substrate bearer rejected simultaneously by 4 batch requests: only one re-mint.
+        let handler: Handler = Arc::new(move |_, _, head| {
+            if head.contains("Bearer old-search") {
+                (401, String::new(), String::new())
+            } else {
+                (200, String::new(), json!({"EntitySets":[]}).to_string())
+            }
+        });
+        let (origin, _) = server(handler).await;
+        let expires = now() + 3600;
+        let old = json!({"ok":true,"profile":{"id":"user-one","tenantId":"tenant-one"},"lease":{
+            "spaces":{"token":"spaces-secret","expiresAt":expires},
+            "search":{"token":"old-search","expiresAt":expires}}});
+        let fresh = json!({"ok":true,"profile":{"id":"user-one","tenantId":"tenant-one"},"lease":{
+            "spaces":{"token":"spaces-secret","expiresAt":expires},
+            "search":{"token":"fresh-search","expiresAt":expires}}});
+        let mints = Arc::new(AtomicUsize::new(0));
+        let lease = lease_with(&origin, vec![old, fresh], mints.clone());
+        let search_batch = json!({"action":"batch","requests":[
+            {"service":"substrate","path":"/searchservice/api/v2/query","method":"POST","query":[],"body":{}},
+            {"service":"substrate","path":"/searchservice/api/v2/query","method":"POST","query":[],"body":{}},
+            {"service":"substrate","path":"/searchservice/api/v2/query","method":"POST","query":[],"body":{}},
+            {"service":"substrate","path":"/searchservice/api/v2/query","method":"POST","query":[],"body":{}}
+        ]});
+        let result = lease.evaluate(search_batch).await.unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(
+            result["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["ok"] == true)
+        );
+        assert_eq!(mints.load(Ordering::SeqCst), 2);
     }
 
     #[test]

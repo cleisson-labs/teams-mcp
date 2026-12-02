@@ -140,10 +140,29 @@
         }
 
         const shapes = {
-            substrate: {method:'POST', path:/^\/(?:searchservice\/api\/v2\/query|search\/api\/v1\/suggestions)$/, base:'https://substrate.office.com'},
-            chat: {method:'GET', path:/^\/v1\/(?:users\/ME\/conversations(?:\/[^/]+(?:\/messages(?:\/[^/]+)?)?)?|threads\/[^/]+\/consumptionhorizons)$/, key:'chatServiceAfd', root:/^\/api\/chatsvc\/[a-z]+$/},
-            csa: {method:'GET', path:/^\/api\/(?:v3\/teams\/users\/me|v1\/teams\/users\/me\/conversationFolders)$/, key:'chatSvcAggAfd', root:/^\/api\/csa\/[a-z]+$/},
-            profile: {method:'POST', path:/^\/beta\/users\/fetchShortProfile$/, key:'middleTier', root:/^\/api\/mt\/(?:part\/)?[a-z]+(?:-\d+)?$/}
+          substrate: {
+            method: 'POST',
+            path: /^\/(?:searchservice\/api\/v2\/query|search\/api\/v1\/suggestions)$/,
+            base: 'https://substrate.office.com'
+          },
+          chat: {
+            method: 'GET',
+            path: /^\/v1\/users\/ME\/conversations(?:\/[^/]+(?:\/messages(?:\/[^/]+)?)?)?$/,
+            key: 'chatServiceAfd',
+            root: /^\/api\/chatsvc\/[a-z]+$/
+          },
+          csa: {
+            method: 'GET',
+            path: /^\/api\/(?:v3\/teams\/users\/me|v1\/teams\/users\/me\/conversationFolders)$/,
+            key: 'chatSvcAggAfd',
+            root: /^\/api\/csa\/[a-z]+$/
+          },
+          profile: {
+            method: 'POST',
+            path: /^\/beta\/users\/fetchShortProfile$/,
+            key: 'middleTier',
+            root: /^\/api\/mt\/(?:part\/)?[a-z]+(?:-\d+)?$/
+          }
         };
 
         function trustedRoot(base, shape) {
@@ -201,10 +220,13 @@
                     return fetchJson(url, options, true);
                 }
                 if (response.status === 400 && new URL(url).pathname === '/search/api/v1/suggestions') {
-                    const body = await responseText(response, 16384);
-                    if (body.includes('No providers were enabled') && body.includes('GuestAccess: True')) {
-                        fail('FEATURE_UNAVAILABLE', 'Teams people search is unavailable for this guest account. Use a known person ID or search in the Teams interface.');
-                    }
+                  const body = await responseText(response, 16384).catch(() => '');
+                  if (body.includes('No providers were enabled') &&
+                      body.includes('GuestAccess: True')) {
+                    fail(
+                        'FEATURE_UNAVAILABLE',
+                        'Teams people search is unavailable for this guest account. Use a known person ID or search in the Teams interface.');
+                  }
                 }
                 const code = response.status === 401 ? 'AUTH_EXPIRED' : response.status === 403 ? 'ACCESS_DENIED' : response.status === 429 ? 'RATE_LIMITED' : 'API_ERROR';
                 fail(code, `Teams returned HTTP ${response.status}. ${response.status === 401 ? 'Use the open Teams page to renew the session.' : 'Retry later or check access in Teams.'}`);
@@ -268,17 +290,30 @@
                 body = {...body, cvid:crypto.randomUUID(), logicalId:crypto.randomUUID()};
                 if (request.path === '/searchservice/api/v2/query') body.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
             }
-            const send = async () => {
-                const headers = {Authorization:`Bearer ${bearer}`, Accept:'application/json', 'Content-Type':'application/json'};
-                if (request.service !== 'substrate') headers.Authentication = `skypetoken=${(await exchange(auth)).token}`;
-                return fetchJson(url, {method:request.method, headers, ...(body != null ? {body:JSON.stringify(body)} : {})});
+            const send = async (retryAuth) => {
+              const headers = {Authorization: `Bearer ${bearer}`, Accept: 'application/json'};
+              if (body != null) headers['Content-Type'] = 'application/json';
+              let used = null;
+              if (request.service !== 'substrate') {
+                used = await exchange(auth);
+                headers.Authentication = `skypetoken=${used.token}`;
+              }
+              try {
+                return await fetchJson(url, {
+                  method: request.method,
+                  headers,
+                  ...(body != null ? {body: JSON.stringify(body)} : {})
+                });
+              } catch (error) {
+                if (!retryAuth || !used || !failures.has(error) || error.code !== 'AUTH_EXPIRED') {
+                  throw error;
+                }
+                const key = `${auth.profile.id}:${auth.profile.tenantId}`;
+                if (skypeCache.get(key) === used) skypeCache.delete(key);
+                return send(false);
+              }
             };
-            try { return await send(); }
-            catch (error) {
-                if (!failures.has(error) || error.code !== 'AUTH_EXPIRED' || request.service === 'substrate') throw error;
-                skypeCache.delete(`${auth.profile.id}:${auth.profile.tenantId}`);
-                return send();
-            }
+            return send(true);
         }
 
         async function batch(requests, view, auth) {

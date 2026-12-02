@@ -66,7 +66,7 @@ async fn prepare_inner(endpoint: &str, url: &str) -> Result<(), Failure> {
         .as_str()
         .ok_or_else(|| failure("BROWSER_RESTORE_FAILED"))?;
     let expression = format!(
-        "(() => {{ if (location.href !== 'about:blank' && !['https://login.microsoftonline.com','https://login.live.com','https://login.microsoft.com'].includes(location.origin)) return false; location.replace({}); return true; }})()",
+        "(() => {{ if (location.href !== 'about:blank' && !['https://login.microsoftonline.com','https://login.live.com','https://login.microsoft.com','https://login.windows.net'].includes(location.origin)) return false; location.replace({}); return true; }})()",
         serde_json::to_string(url).expect("string serialization")
     );
     let result = cdp
@@ -102,7 +102,12 @@ fn bootstrap_page(value: &str) -> bool {
             && url.password().is_none()
             && matches!(
                 url.host_str(),
-                Some("login.microsoftonline.com" | "login.live.com" | "login.microsoft.com")
+                Some(
+                    "login.microsoftonline.com"
+                        | "login.live.com"
+                        | "login.microsoft.com"
+                        | "login.windows.net"
+                )
             )
     })
 }
@@ -145,6 +150,15 @@ mod tests {
             ),
             (
                 vec!["https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"],
+                vec![
+                    "Target.getTargets",
+                    "Target.attachToTarget",
+                    "Runtime.evaluate",
+                    "Target.detachFromTarget",
+                ],
+            ),
+            (
+                vec!["https://login.windows.net/common/oauth2/authorize"],
                 vec![
                     "Target.getTargets",
                     "Target.attachToTarget",

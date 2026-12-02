@@ -56,8 +56,11 @@ fn script_generation_keeps_user_input_in_quoted_data_and_checks_running_app() {
         },
         &input,
         "slot-test",
+        std::time::Duration::from_secs(120),
     );
     assert!(script.contains(".running()"));
+    assert!(script.contains("Date.now()+115000"));
+    assert!(script.contains("120000"));
     assert!(script.contains("JSON.stringify"));
     assert!(script.contains("teams.microsoft.com"));
     assert!(script.contains("nativeApp"));
@@ -266,6 +269,7 @@ async fn automation_output_is_bounded_before_parsing() {
         app::read_capped(&b"12345"[..], 4).await.unwrap_err().code,
         "APP_OUTPUT_TOO_LARGE"
     );
+    assert_eq!(app::read_prefix(&b"123456"[..], 4).await, b"1234");
 }
 
 #[cfg(target_os = "macos")]

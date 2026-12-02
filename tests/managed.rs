@@ -103,6 +103,7 @@ async fn output(command: Command) -> Value {
 }
 
 async fn output_and_diagnostics(mut command: Command) -> (Value, String) {
+    command.stdin(std::process::Stdio::null());
     let result = tokio::time::timeout(Duration::from_secs(25), command.output())
         .await
         .unwrap()
@@ -332,6 +333,7 @@ async fn login_waits_for_signin_then_saves_the_account_and_closes_the_window() {
     let mut login = fixture.command();
     login
         .args(["auth", "login"])
+        .env("TEAMS_HIDDEN_TAB", "1")
         .stdin(std::process::Stdio::null());
     let result = output(login).await;
     assert_eq!(result["signedIn"], true);

@@ -90,6 +90,7 @@ pub(super) async fn identity(config: &Config, endpoint: &str) -> Option<(String,
     snapshot.auth_source = AuthSource::Browser;
     snapshot.cdp_url = Some(endpoint.into());
     snapshot.target_id = None;
+    snapshot.hidden_tab = false;
     snapshot.request_timeout = Duration::from_secs(5);
     let selected = snapshot.clone();
     let Ok(Ok(response)) = timeout(

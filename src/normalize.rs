@@ -376,11 +376,13 @@ fn enrich(fields: &mut Map<String, Value>, properties: &Value) {
     {
         fields.insert("replyTo".into(), json!(quoted));
     }
-    let cards: Vec<&str> = properties["cards"]
+    let embedded_cards = embedded(&properties["cards"]);
+    let cards: Vec<&str> = embedded_cards
         .as_array()
         .into_iter()
         .flatten()
         .map(|card| text(card, "appName"))
+        .filter(|name| !name.is_empty())
         .collect();
     if !cards.is_empty() {
         fields.insert("cards".into(), json!(cards));
@@ -596,7 +598,12 @@ fn rank_contacts(conversations: &Value, profile: &Value) -> Result<Vec<(String, 
         }
     }
     let mut ranked: Vec<_> = tally.into_iter().collect();
-    ranked.sort_by(|(_, a), (_, b)| b.score.cmp(&a.score).then(b.last.cmp(&a.last)));
+    ranked.sort_by(|(id_a, a), (id_b, b)| {
+        b.score
+            .cmp(&a.score)
+            .then(b.last.cmp(&a.last))
+            .then_with(|| id_a.cmp(id_b))
+    });
     Ok(ranked)
 }
 
@@ -704,7 +711,12 @@ fn classify<'a>(conversation: &'a Value, profile: &Value) -> ReadState<'a> {
         return ReadState::Read;
     }
     let me = text(profile, "mri");
-    if me.is_empty() || text(last, "from").rsplit('/').next() == Some(me) {
+    if me.is_empty()
+        || text(last, "from")
+            .rsplit('/')
+            .next()
+            .is_some_and(|from| from.eq_ignore_ascii_case(me))
+    {
         return ReadState::Unknown("self-reply-gap-or-unknown-current-user");
     }
     ReadState::Pending { id, read }
@@ -784,7 +796,7 @@ pub fn unread(
         );
     }
     Ok(
-        json!({"unreadChats":chats,"unreadChannels":channels,"unknown":unknown,"emptyConversations":empty,"totalChecked":selected.len(),"coverage":{"scope":"recent-conversations","maxConversations":200,"complete":false,"exactUnreadCountAvailable":!messages.is_empty()}}),
+        json!({"unreadChats":chats,"unreadChannels":channels,"unknown":unknown,"emptyConversations":empty,"totalChecked":selected.len(),"coverage":{"scope":"recent-conversations","maxConversations":200,"complete":false,"exactUnreadCountAvailable":messages.iter().any(|item| batch_data(Some(item)).is_some())}}),
     )
 }
 
@@ -807,7 +819,7 @@ fn attach_unread(
     let options = Options::default();
     let unread: Vec<Value> = raw
         .iter()
-        .filter(|message| readable(message) && mri(text(message, "from")) != me)
+        .filter(|message| readable(message) && !mri(text(message, "from")).eq_ignore_ascii_case(me))
         .filter_map(|message| self::message(message, conversation, &options, false).ok())
         .collect();
     entry["unreadCount"] = json!(unread.len());
