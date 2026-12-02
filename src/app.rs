@@ -42,7 +42,7 @@ impl App {
             return Err(app_failure("APP_UNSUPPORTED_PLATFORM"));
         }
         timeout(
-            Duration::from_secs(65),
+            self.config.request_timeout,
             self.evaluate_with(input, run_script),
         )
         .await
@@ -68,7 +68,8 @@ impl App {
             .map_err(|_| app_failure("APP_PROTOCOL_ERROR"))?;
         let target = select_target(&targets, self.config.app_window_id)?;
         let slot = format!("__teams_mcp_{}", uuid::Uuid::new_v4().simple());
-        let value = parse_response(&run(execution_script(&target, &input, &slot)).await?)?;
+        let script = execution_script(&target, &input, &slot, self.config.request_timeout);
+        let value = parse_response(&run(script).await?)?;
         self.identity.check(&self.config, &value)?;
         Ok(value)
     }
@@ -153,10 +154,20 @@ try {{
     )
 }
 
-pub(crate) fn execution_script(target: &AppTarget, input: &Value, slot: &str) -> String {
+pub(crate) fn execution_script(
+    target: &AppTarget,
+    input: &Value,
+    slot: &str,
+    request_timeout: Duration,
+) -> String {
+    let poll_ms = request_timeout
+        .saturating_sub(Duration::from_secs(5))
+        .max(Duration::from_secs(5))
+        .as_millis() as u64;
+    let cleanup_ms = poll_ms.saturating_add(5000);
     let mut input = input.clone();
     input["nativeApp"] = json!(true);
-    let launch = launch_expression(&input, slot);
+    let launch = launch_expression(&input, slot, cleanup_ms);
     let poll = format!(
         r#"(() => {{ const value=globalThis[{}]; if(typeof value!=='string') return 'TEAMS_MCP_PENDING'; delete globalThis[{}]; return value; }})()"#,
         js_string(slot),
@@ -177,7 +188,7 @@ try {{
     tab=window.tabs().find(tab => Number(tab.id())==={});
     if(!tab || !isTeams(tab.url())) throw {{appCode:'APP_TEAMS_TAB_REQUIRED'}};
     if(String(tab.execute({{javascript:{}}}))!=='TEAMS_MCP_STARTED') throw {{appCode:'APP_PROTOCOL_ERROR'}};
-    const deadline=Date.now()+40000;
+    const deadline=Date.now()+{};
     while(Date.now()<deadline) {{
         if(!isTeams(tab.url())) throw {{appCode:'APP_TEAMS_TAB_REQUIRED'}};
         const result=String(tab.execute({{javascript:{}}}));
@@ -194,12 +205,13 @@ finally {{
         target.window_id,
         target.tab_id,
         js_string(&launch),
+        poll_ms,
         js_string(&poll),
         js_string(&cleanup)
     )
 }
 
-fn launch_expression(input: &Value, slot: &str) -> String {
+fn launch_expression(input: &Value, slot: &str, cleanup_ms: u64) -> String {
     let input = input
         .to_string()
         .replace('\u{2028}', "\\u2028")
@@ -210,11 +222,12 @@ const slot={};
 Object.defineProperty(globalThis,slot,{{value:null,writable:true,configurable:true}});
 const store=value => {{ if(Object.prototype.hasOwnProperty.call(globalThis,slot)) globalThis[slot]=JSON.stringify(value); }};
 const failed=() => store({{ok:false,error:{{code:'APP_REQUEST_FAILED'}}}});
-setTimeout(() => {{ delete globalThis[slot]; }},45000);
+setTimeout(() => {{ delete globalThis[slot]; }},{});
 Promise.resolve().then(() => ({})({})).then(value => {{ try {{ store(value); }} catch(error) {{ failed(); }} }}).catch(failed);
 return 'TEAMS_MCP_STARTED';
 }})()"#,
         js_string(slot),
+        cleanup_ms,
         include_str!("bridge.js"),
         input
     )
@@ -323,6 +336,12 @@ pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
     Ok(bytes)
 }
 
+pub(crate) async fn read_prefix<R: AsyncRead + Unpin>(reader: R, limit: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = reader.take(limit as u64).read_to_end(&mut bytes).await;
+    bytes
+}
+
 pub(crate) async fn run_script(script: String) -> Result<String, Failure> {
     let mut child = Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript"])
@@ -353,17 +372,16 @@ pub(crate) async fn run_script(script: String) -> Result<String, Failure> {
     let (written, output, errors, status) = tokio::join!(
         write,
         read_capped(stdout, MAX_OUTPUT),
-        read_capped(stderr, 16384),
+        read_prefix(stderr, 16384),
         child.wait()
     );
-    let output = output?;
-    let errors = errors?;
     if !status
         .map_err(|_| app_failure("APP_AUTOMATION_FAILED"))?
         .success()
     {
         return Err(automation_failure(&String::from_utf8_lossy(&errors)));
     }
+    let output = output?;
     written.map_err(|_| app_failure("APP_AUTOMATION_FAILED"))?;
     String::from_utf8(output).map_err(|_| app_failure("APP_PROTOCOL_ERROR"))
 }

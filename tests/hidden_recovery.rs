@@ -77,6 +77,24 @@ async fn lease_session_recheck_waits_for_an_active_hidden_target_mint() {
     fixture.peer.await.unwrap();
 }
 
+#[tokio::test]
+async fn cancelled_hidden_lease_mint_closes_the_hidden_target() {
+    let mut fixture = HiddenFixture::new(Transport::Lease).await;
+    let read = fixture.read();
+    timeout(Duration::from_secs(3), &mut fixture.held)
+        .await
+        .unwrap()
+        .unwrap();
+    read.abort();
+    let _ = read.await;
+    timeout(Duration::from_secs(3), fixture.closed.recv())
+        .await
+        .expect("cancelling a hidden lease mint must close its hidden target")
+        .unwrap();
+    drop(fixture.server);
+    fixture.peer.await.unwrap();
+}
+
 struct HiddenFixture {
     server: TeamsServer,
     held: oneshot::Receiver<()>,

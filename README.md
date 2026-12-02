@@ -6,7 +6,7 @@
 [![Coverage report](https://img.shields.io/badge/coverage-Rust%20%26%20JS-blue)](https://github.com/cleisson-labs/teams-mcp/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/cleisson-labs/teams-mcp/badge)](https://scorecard.dev/viewer/?uri=github.com/cleisson-labs/teams-mcp)
 
-An unofficial, read-only Microsoft Teams MCP server for Codex and Claude Code.
+An unofficial, read-only Microsoft Teams MCP server for Codex, Claude Code, and Antigravity CLI.
 The default source is **your existing browser's approved Teams session**. A Rust
 binary mints short-lived access tokens from that session, then calls Teams over
 HTTPS. Browser cookies and refresh tokens stay in the browser; access tokens live
@@ -57,16 +57,17 @@ A successful `teams_status` reports `authentication.state: "verified"` and
 `sessionVerified: true`; `apiAccess: "not_checked"` means individual remote API
 permissions still need their actual reads.
 
-## Codex and Claude Code
+## Codex, Claude Code, and Antigravity CLI
 
 With no action argument the binary speaks MCP over stdin/stdout. Initialization
 and tool discovery do not require Chrome, a network connection, or a signed-in
 session. Authentication failures are structured tool errors.
 
-Use [examples/codex.toml](examples/codex.toml) or
-[examples/claude.json](examples/claude.json), replacing `/absolute/path/to/teams-mcp`
-with the checkout path on your computer. From the project directory, register
-Claude Code with:
+Use [examples/codex.toml](examples/codex.toml),
+[examples/claude.json](examples/claude.json), or
+[examples/antigravity.json](examples/antigravity.json), replacing
+`/absolute/path/to/teams-mcp` with the checkout path on your computer. From the
+project directory, register Claude Code with:
 
 ```sh
 claude mcp add --scope project teams_rust -- "$(pwd)/target/release/teams-mcp"
@@ -78,15 +79,25 @@ For Codex:
 codex mcp add teams_rust -- "$(pwd)/target/release/teams-mcp"
 ```
 
+For Antigravity CLI:
+
+```sh
+agy mcp add teams_rust -- "$(pwd)/target/release/teams-mcp"
+```
+
+Antigravity CLI reads global MCP servers from `~/.gemini/config/mcp_config.json`
+and workspace-scoped servers from `.agents/mcp_config.json`, using the `mcpServers`
+shape in [examples/antigravity.json](examples/antigravity.json).
+
 Use a 90-second tool timeout to allow a cold session check. One MCP process keeps
 one CDP connection and the installed bridge across calls, and concurrent tool calls
 run in parallel. Set the same profile,
-account and tenant environment values in both clients when customizing them.
+account and tenant environment values across clients when customizing them.
 These commands register the connector; they do not sign in to Teams.
 Claude Desktop accepts the same `mcpServers` JSON shape; its UI is not tested here.
 Existing global MCP registrations are not automatically replaced.
 
-Both clients receive the same server instructions and structured authentication
+All supported clients receive the same server instructions and structured authentication
 recovery information. The intended recovery workflow is:
 
 1. Recognize the authentication failure and explain which selected session needs
@@ -120,14 +131,15 @@ source-specific CLI setup command provided in recovery information.
 This is a stdio server. Codex's `/mcp login` / `codex mcp login` handles OAuth for
 HTTP servers and cannot start this connector's session setup; see the
 [official Codex command documentation](https://learn.chatgpt.com/docs/developer-commands#codex-mcp).
-For this connector in either Codex or Claude Code, use `teams-mcp auth login` with
+For this connector in Codex, Claude Code, or Antigravity CLI, use `teams-mcp auth login` with
 the same authentication source and configuration as the MCP registration.
 
 **Default change:** registrations without `--auth-source` or `TEAMS_AUTH_SOURCE`
 now use the existing browser. To keep using a previously configured managed
 profile, select `--auth-source headless` explicitly in both setup and client
-configuration. See [Codex headless](examples/codex-headless.toml) and
-[Claude Code headless](examples/claude-headless.json) examples.
+configuration. See [Codex headless](examples/codex-headless.toml),
+[Claude Code headless](examples/claude-headless.json), and
+[Antigravity CLI headless](examples/antigravity-headless.json) examples.
 
 ## Authentication sources
 
@@ -255,13 +267,15 @@ Tests use synthetic encrypted caches, local CDP fixtures and owned fake browser
 processes. Node is needed only for bridge tests. The macOS process regression
 runs the harmless expression `1 + 1`; it sends no Apple Events to Teams.
 
-To exercise the installed Codex and Claude Code clients:
+To exercise the installed Codex, Claude Code, or Antigravity CLI clients:
 
 ```sh
 # Tool discovery and missing-auth errors, no browser or real Teams access:
 python3 scripts/smoke-clients.py --protocol-only
+python3 scripts/smoke-clients.py --client antigravity --protocol-only
 # After setup: status and a unique negative search, metadata-only output:
 python3 scripts/smoke-clients.py
+python3 scripts/smoke-clients.py --client all
 ```
 
 The smoke script uses temporary client configurations and normal model access.
@@ -340,7 +354,7 @@ archive commands, and [SECURITY.md](SECURITY.md) for the authentication boundary
 and private vulnerability reporting. Contributions are licensed under the
 [MIT License](LICENSE). [NOTICE](NOTICE) retains upstream attribution.
 
-This project is not affiliated with or endorsed by Microsoft, OpenAI or Anthropic.
+This project is not affiliated with or endorsed by Microsoft, OpenAI, Anthropic or Google.
 Its private Teams API integration is experimental and can break when Teams changes.
 macOS has been live-tested; Linux and Windows have not been live-qualified.
 

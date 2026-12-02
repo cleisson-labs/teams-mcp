@@ -411,6 +411,31 @@ async fn app_cdp_uses_its_explicit_endpoint_and_native_host_world() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn app_cdp_timeout_reports_app_timeout_code() {
+    let (listener, endpoint) = listener("app-timeout").await;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        let _call = receive_call(&mut ws).await;
+        // Hold the request open until the client times out and disconnects.
+        let _ = ws.next().await;
+    });
+    let browser = Browser::new(Config {
+        auth_source: teams_mcp::config::AuthSource::App,
+        app_cdp_url: Some(endpoint),
+        request_timeout: std::time::Duration::from_millis(50),
+        ..Config::default()
+    });
+    let error = browser
+        .evaluate(json!({"action":"status"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "APP_TIMEOUT");
+    drop(browser);
+    server.await.unwrap();
+}
+
 async fn hidden_fixture(url: &'static str) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     let (listener, endpoint) = listener("hidden").await;
     let server = tokio::spawn(async move {

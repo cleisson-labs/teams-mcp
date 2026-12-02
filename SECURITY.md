@@ -37,7 +37,7 @@ tokens, signed-in profiles, Keychain data, message bodies or unredacted logs.
   calls never open visible sign-in windows. Session renewal still depends on
   Microsoft; expiry can require explicit interactive sign-in.
 - Authentication recovery metadata contains setup and verification instructions,
-  never credentials. Codex and Claude Code may run explicit setup when the owner
+  never credentials. Codex, Claude Code, and Antigravity CLI may run explicit setup when the owner
   has authorized sign-in, then verify the selected session and retry the read once.
   Sign-in and MFA remain in the selected browser or App. An access denial is not a
   request to bypass policy or repeatedly authenticate. Local setup status does not

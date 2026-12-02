@@ -64,12 +64,10 @@ fn mri(value: &str) -> &str {
         .map_or(value, |(_, mri)| mri)
 }
 fn arrival(message: &Value) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(first_text(
-        message,
-        &["originalarrivaltime", "composetime"],
-    ))
-    .ok()
-    .map(|time| time.timestamp_millis())
+    first_text(message, &["originalarrivaltime", "composetime"])
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(jiff::Timestamp::as_millisecond)
 }
 /// A batch item's data when its request succeeded.
 fn batch_data(item: Option<&Value>) -> Option<&Value> {
@@ -173,8 +171,8 @@ fn search_item(item: &Value) -> Value {
 }
 
 fn search_message_id(source: &Value, timestamp: &str) -> String {
-    if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(timestamp) {
-        return timestamp.timestamp_millis().to_string();
+    if let Ok(timestamp) = timestamp.parse::<jiff::Timestamp>() {
+        return timestamp.as_millisecond().to_string();
     }
     first_text(
         source,
@@ -378,11 +376,13 @@ fn enrich(fields: &mut Map<String, Value>, properties: &Value) {
     {
         fields.insert("replyTo".into(), json!(quoted));
     }
-    let cards: Vec<&str> = properties["cards"]
+    let embedded_cards = embedded(&properties["cards"]);
+    let cards: Vec<&str> = embedded_cards
         .as_array()
         .into_iter()
         .flatten()
         .map(|card| text(card, "appName"))
+        .filter(|name| !name.is_empty())
         .collect();
     if !cards.is_empty() {
         fields.insert("cards".into(), json!(cards));
@@ -598,7 +598,12 @@ fn rank_contacts(conversations: &Value, profile: &Value) -> Result<Vec<(String, 
         }
     }
     let mut ranked: Vec<_> = tally.into_iter().collect();
-    ranked.sort_by(|(_, a), (_, b)| b.score.cmp(&a.score).then(b.last.cmp(&a.last)));
+    ranked.sort_by(|(id_a, a), (id_b, b)| {
+        b.score
+            .cmp(&a.score)
+            .then(b.last.cmp(&a.last))
+            .then_with(|| id_a.cmp(id_b))
+    });
     Ok(ranked)
 }
 
@@ -633,9 +638,10 @@ pub fn contacts(
             let mri = format!("8:orgid:{id}");
             let person = known.get(&mri).copied().unwrap_or(&Value::Null);
             let name = first_text(person, &["displayName"]);
-            let time = chrono::DateTime::from_timestamp_millis(contact.last)
-                .filter(|_| contact.last > 0)
-                .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let time = (contact.last > 0)
+                .then(|| jiff::Timestamp::from_second(contact.last / 1000).ok())
+                .flatten()
+                .map(|time| time.to_string());
             json!({"mri":mri,"displayName":if name.is_empty() { contact.name.as_str() } else { name },
                 "email":person.get("email").or_else(||person.get("userPrincipalName")),"lastInteraction":time})
         })
@@ -705,7 +711,12 @@ fn classify<'a>(conversation: &'a Value, profile: &Value) -> ReadState<'a> {
         return ReadState::Read;
     }
     let me = text(profile, "mri");
-    if me.is_empty() || text(last, "from").rsplit('/').next() == Some(me) {
+    if me.is_empty()
+        || text(last, "from")
+            .rsplit('/')
+            .next()
+            .is_some_and(|from| from.eq_ignore_ascii_case(me))
+    {
         return ReadState::Unknown("self-reply-gap-or-unknown-current-user");
     }
     ReadState::Pending { id, read }
@@ -785,7 +796,7 @@ pub fn unread(
         );
     }
     Ok(
-        json!({"unreadChats":chats,"unreadChannels":channels,"unknown":unknown,"emptyConversations":empty,"totalChecked":selected.len(),"coverage":{"scope":"recent-conversations","maxConversations":200,"complete":false,"exactUnreadCountAvailable":!messages.is_empty()}}),
+        json!({"unreadChats":chats,"unreadChannels":channels,"unknown":unknown,"emptyConversations":empty,"totalChecked":selected.len(),"coverage":{"scope":"recent-conversations","maxConversations":200,"complete":false,"exactUnreadCountAvailable":messages.iter().any(|item| batch_data(Some(item)).is_some())}}),
     )
 }
 
@@ -808,7 +819,7 @@ fn attach_unread(
     let options = Options::default();
     let unread: Vec<Value> = raw
         .iter()
-        .filter(|message| readable(message) && mri(text(message, "from")) != me)
+        .filter(|message| readable(message) && !mri(text(message, "from")).eq_ignore_ascii_case(me))
         .filter_map(|message| self::message(message, conversation, &options, false).ok())
         .collect();
     entry["unreadCount"] = json!(unread.len());

@@ -1,7 +1,7 @@
 use crate::{
     app::App,
     auth,
-    cdp::Browser,
+    cdp::{Browser, HiddenScope},
     config::{AuthSource, Config, Transport},
     error::Failure,
     lease::{Lease, Mint},
@@ -39,20 +39,16 @@ impl TeamsServer {
         let app = App::new(config.clone());
         let session_gate = Arc::new(tokio::sync::Mutex::new(()));
         let lease = (config.transport == Transport::Lease).then(|| {
-            let (source, browser, app) = (config.clone(), browser.clone(), app.clone());
-            let session_gate = session_gate.clone();
+            let (source, mint_browser, app) = (config.clone(), browser.clone(), app.clone());
             let mint: Mint = Arc::new(move || {
-                let (source, browser, app) = (source.clone(), browser.clone(), app.clone());
-                let session_gate = session_gate.clone();
+                let (source, browser, app) = (source.clone(), mint_browser.clone(), app.clone());
                 Box::pin(async move {
-                    let _session = session_gate.lock().await;
-                    let minted = session(&source, &browser, &app, json!({"action":"lease"})).await;
-                    // A hidden Teams page in the user's browser is only needed while minting.
-                    browser.release_hidden().await;
-                    minted
+                    session(&source, &browser, &app, json!({"action":"lease"})).await
                 })
             });
-            Lease::new(mint, config.log).map(Arc::new)
+            Lease::new(mint, config.log).map(|lease| {
+                Arc::new(lease.with_hidden_cleanup(browser.clone(), session_gate.clone()))
+            })
         });
         Self {
             browser,
@@ -141,8 +137,8 @@ impl TeamsServer {
 
     async fn verify_session(&self) -> Result<Value, Failure> {
         // A recovery check must observe the selected source, not an older in-memory lease.
-        let _session = if self.lease.is_some() {
-            Some(self.session_gate.lock().await)
+        let scope = if self.lease.is_some() {
+            Some(HiddenScope::acquire(&self.browser, &self.session_gate).await)
         } else {
             None
         };
@@ -153,8 +149,8 @@ impl TeamsServer {
             json!({"action":"status"}),
         )
         .await;
-        if self.lease.is_some() {
-            self.browser.release_hidden().await;
+        if let Some(scope) = scope {
+            scope.release().await;
         }
         result
     }

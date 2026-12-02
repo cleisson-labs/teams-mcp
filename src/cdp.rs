@@ -102,11 +102,16 @@ impl Browser {
         self.identity.apply(&config, &mut input)?;
         input["nativeApp"] = json!(self.config.auth_source == AuthSource::App);
         let limit = self.config.request_timeout;
+        let timeout_code = if self.config.auth_source == AuthSource::App {
+            "APP_TIMEOUT"
+        } else {
+            "BROWSER_TIMEOUT"
+        };
         let value = timeout(limit, self.evaluate_inner(input))
             .await
             .map_err(|_| {
                 Failure::new(
-                    "BROWSER_TIMEOUT",
+                    timeout_code,
                     &format!(
                         "Teams did not respond within {} seconds. Check the open Teams page and retry.",
                         limit.as_secs()
@@ -240,7 +245,39 @@ impl Browser {
                 .await;
         }
     }
+}
 
+/// Holds the session gate across hidden-tab work and ensures the hidden target is
+/// closed even if the calling future is cancelled or times out.
+pub(crate) struct HiddenScope(Option<(Browser, tokio::sync::OwnedMutexGuard<()>)>);
+
+impl HiddenScope {
+    pub(crate) async fn acquire(browser: &Browser, gate: &Arc<Mutex<()>>) -> Self {
+        Self(Some((browser.clone(), gate.clone().lock_owned().await)))
+    }
+
+    pub(crate) async fn release(mut self) {
+        if let Some((browser, _gate)) = self.0.take() {
+            browser.release_hidden().await;
+        }
+    }
+}
+
+impl Drop for HiddenScope {
+    fn drop(&mut self) {
+        if let Some((browser, gate)) = self.0.take()
+            && browser.hidden_tab()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _gate = gate;
+                browser.release_hidden().await;
+            });
+        }
+    }
+}
+
+impl Browser {
     async fn evaluate_inner(&self, input: Value) -> Result<Value, Failure> {
         let cdp = self.connection().await?;
         let result = if self.managed() {

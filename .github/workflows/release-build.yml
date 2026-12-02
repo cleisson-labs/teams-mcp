@@ -99,7 +99,7 @@ jobs:
     needs: [source, build]
     permissions:
       contents: read
-    uses: cleisson-labs/.github/.github/workflows/release-assets.yml@03f53ed9e71b2741c683c448a538f7a7b8aa1786 # v1.0.0
+    uses: cleisson-labs/.github/.github/workflows/release-assets.yml@60b15e5b04ddffadb717dc4903287ac55637d5cc # v1.0.1
     with:
       assets: |
         teams-mcp-${{ needs.source.outputs.version }}-source.zip

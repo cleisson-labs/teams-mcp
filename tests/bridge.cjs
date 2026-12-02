@@ -285,3 +285,46 @@ test('lease returns only the selected account access tokens and never refresh to
  assert.equal(result.lease.search.token,token.secret);assert.equal(result.lease.csa,null);
  assert.ok(!JSON.stringify(result).includes('refresh-marker'));assert.ok(!JSON.stringify(result).includes(foreign.secret));
 });
+
+test('concurrent batch 401 renews the Skype token once and GET omits Content-Type', async () => {
+  let authz = 0;
+  const run = environment(chatStorage(region()), '', async (url, options) => {
+    if (new URL(url).hostname === 'authsvc.teams.microsoft.com') {
+      authz++;
+      assert.equal(options.headers['Content-Type'], 'application/json');
+      return json({tokens: {skypeToken: `skype-${authz}`, expiresIn: 3600}});
+    }
+    assert.equal(options.headers['Content-Type'], undefined);
+    if (options.headers.Authentication === 'skypetoken=skype-1') return json({}, {status: 401});
+    return json({messages: []});
+  });
+  const requests = ['a', 'b', 'c', 'd'].map(
+      id => ({...chatRequest, path: `/v1/users/ME/conversations/${id}/messages`}));
+  const result = await run({action: 'batch', requests});
+  assert.equal(result.ok, true);
+  assert.ok(result.data.every(item => item.ok));
+  assert.equal(authz, 2);
+});
+
+test(
+    'oversized 400 suggestions error stays API_ERROR and consumptionhorizons is rejected',
+    async () => {
+      const fetch = async () => new Response('x'.repeat(20000), {status: 400});
+      const run = environment({[cacheKey]: JSON.stringify(token)}, '', fetch);
+      const failed = await run({
+        action: 'request',
+        request: {
+          service: 'substrate',
+          path: '/search/api/v1/suggestions',
+          method: 'POST',
+          query: [],
+          body: {}
+        }
+      });
+      assert.equal(failed.error.code, 'API_ERROR');
+      const horizon = await environment(chatStorage(region()))({
+        action: 'request',
+        request: {...chatRequest, path: '/v1/threads/19%3Aa/consumptionhorizons'}
+      });
+      assert.equal(horizon.error.code, 'UNSAFE_ENDPOINT');
+    });
