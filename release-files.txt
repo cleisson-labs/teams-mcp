@@ -17,6 +17,10 @@ SECURITY.md
 deny.toml
 docs/reverse-engineering.md
 docs/verification.md
+examples/antigravity-app.json
+examples/antigravity-browser.json
+examples/antigravity-headless.json
+examples/antigravity.json
 examples/claude-app.json
 examples/claude-browser.json
 examples/claude-headless.json

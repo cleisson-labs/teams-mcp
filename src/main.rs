@@ -19,7 +19,7 @@ teams-mcp auth status    Show local setup evidence; this does not verify authent
 teams-mcp --auth-source headless auth compact   Clear the managed Teams Service Worker cache; sign-in is kept.
 
 No action: MCP over stdio. Default: existing browser with an approved debugging connection.
-Codex and Claude Code use the same error.recovery workflow. MCP OAuth login does not authenticate this stdio server.
+Codex, Claude Code and Antigravity CLI use the same error.recovery workflow. MCP OAuth login does not authenticate this stdio server.
 Common: TEAMS_AUTH_SOURCE, TEAMS_TRANSPORT (page|lease), TEAMS_ACCOUNT, TEAMS_TENANT_ID, TEAMS_REQUEST_TIMEOUT_SECS, TEAMS_MCP_LOG.
 Headless: TEAMS_BROWSER_PROFILE, TEAMS_BROWSER_BINARY, TEAMS_BROWSER (chrome|edge|chromium|brave),
   TEAMS_BROWSER_IDLE_SECS, TEAMS_BROWSER_FREEZE_SECS, TEAMS_BROWSER_CACHE_LIMIT_MB, TEAMS_BROWSER_LEAN, TEAMS_PREWARM.

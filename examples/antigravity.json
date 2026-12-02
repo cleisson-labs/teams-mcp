@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "teams_rust": {
+      "command": "/absolute/path/to/teams-mcp/target/release/teams-mcp",
+      "args": [],
+      "timeoutSeconds": 90
+    }
+  }
+}

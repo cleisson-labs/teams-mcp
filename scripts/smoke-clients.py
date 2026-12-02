@@ -15,17 +15,63 @@ TOOLS = ("teams_status", "teams_search")
 
 
 def result_objects(content):
-    if isinstance(content, str):
+    if isinstance(content, dict):
+        if isinstance(content.get("success"), bool):
+            yield content
+            return
+        content = content.get("content") or ([content] if "text" in content else [])
+    elif isinstance(content, str):
         content = [{"text": content}]
     for block in content or []:
         if not isinstance(block, dict):
             continue
-        try:
-            value = json.loads(block.get("text", ""))
-        except (ValueError, TypeError):
+        text = block.get("text", "")
+        if not isinstance(text, str):
             continue
-        if isinstance(value, dict) and isinstance(value.get("success"), bool):
-            yield value
+        candidates = [text]
+        start = text.find("{")
+        if start > 0:
+            candidates.append(text[start:])
+        for candidate in candidates:
+            try:
+                value = json.loads(candidate)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(value, dict) and isinstance(value.get("success"), bool):
+                yield value
+                break
+            if isinstance(value, list):
+                yield from result_objects(value)
+                break
+
+
+def antigravity_tool_results(event):
+    if event.get("event") != "step_update":
+        return
+    update = event.get("step_update")
+    if not isinstance(update, dict):
+        return
+    if update.get("step_type") != "tool" or update.get("state") not in ("DONE", "ERROR"):
+        return
+    info = update.get("tool_info")
+    if not isinstance(info, dict):
+        return
+    tool_name = info.get("name") or update.get("tool_name") or ""
+    params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+    if tool_name == "call_mcp_tool":
+        if params.get("ServerName") != "teams_rust":
+            return
+        name = params.get("ToolName")
+    elif tool_name.startswith("mcp_teams_rust_"):
+        name = tool_name.removeprefix("mcp_teams_rust_")
+    else:
+        return
+    if not name:
+        return
+    error = info.get("error") if isinstance(info.get("error"), dict) else {}
+    for payload in (info.get("output"), error.get("message")):
+        for value in result_objects(payload):
+            yield name, value
 
 
 def run_client(client, source, binary, directory, protocol_only=False):
@@ -40,7 +86,8 @@ def run_client(client, source, binary, directory, protocol_only=False):
     environment = {"TEAMS_AUTH_SOURCE": source}
     for name in ("TEAMS_ACCOUNT", "TEAMS_TENANT_ID", "TEAMS_CDP_URL", "TEAMS_CDP_PORT_FILE",
                  "TEAMS_TARGET_ID", "TEAMS_APP_WINDOW_ID", "TEAMS_APP_CDP_URL",
-                 "TEAMS_BROWSER_PROFILE", "TEAMS_BROWSER_BINARY"):
+                 "TEAMS_BROWSER", "TEAMS_BROWSER_PROFILE", "TEAMS_BROWSER_BINARY",
+                 "TEAMS_TRANSPORT", "TEAMS_HIDDEN_TAB"):
         if name in os.environ:
             environment[name] = os.environ[name]
     if protocol_only:
@@ -53,6 +100,7 @@ def run_client(client, source, binary, directory, protocol_only=False):
             "Do not call shell, files, browser or any other tools. "
             "Report only whether that structured error was returned."
         )
+    cwd = ROOT
     if client == "claude":
         config = directory / "claude.json"
         config.write_text(json.dumps({"mcpServers": {"teams_rust": {
@@ -63,6 +111,29 @@ def run_client(client, source, binary, directory, protocol_only=False):
                    ",".join("mcp__teams_rust__" + name for name in TOOLS),
                    "--no-chrome", "--disable-slash-commands", "--setting-sources", "",
                    "--settings", '{"disableAllHooks":true}', "--output-format", "stream-json", "--verbose"]
+    elif client == "antigravity":
+        workspace = directory / "antigravity"
+        agents_dir = workspace / ".agents"
+        agents_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config = agents_dir / "mcp_config.json"
+        config.write_text(json.dumps({"mcpServers": {"teams_rust": {
+            "command": str(binary), "args": [], "env": environment,
+            "enabledTools": list(TOOLS),
+            "tools": {name: {"eager": True} for name in TOOLS},
+            "timeoutSeconds": 90}}}))
+        config.chmod(0o600)
+        settings = directory / "antigravity-settings.json"
+        settings.write_text(json.dumps({
+            "permissions": {
+                "allow": [f"mcp(teams_rust/{name})" for name in TOOLS],
+                "deny": ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)"],
+            }
+        }))
+        settings.chmod(0o600)
+        cwd = workspace
+        command = ["agy", "-p", prompt, "--output-format", "stream-json",
+                   "--disable-slash-commands", "--print-timeout", "240s",
+                   "--settings", str(settings)]
     else:
         # Preserve the local auth-store choice without loading other MCPs or plugins.
         config = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"
@@ -81,7 +152,7 @@ def run_client(client, source, binary, directory, protocol_only=False):
             command += ["-c", "mcp_servers.teams_rust.env." + name + "=" + json.dumps(value)]
         command.append(prompt)
     print(json.dumps({"client": client, "source": source, "event": "starting"}), flush=True)
-    process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, text=True)
     deadline = threading.Timer(240, process.kill)
     deadline.daemon = True
@@ -101,6 +172,10 @@ def run_client(client, source, binary, directory, protocol_only=False):
                     for value in result_objects((item.get("result") or {}).get("content")):
                         results[name] = value
                         report(client, source, name, value)
+            elif client == "antigravity":
+                for name, value in antigravity_tool_results(event):
+                    results[name] = value
+                    report(client, source, name, value)
             else:
                 for block in event.get("message", {}).get("content", []):
                     if not isinstance(block, dict):
@@ -145,7 +220,11 @@ def report(client, source, name, value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client", choices=("codex", "claude", "both"), default="both")
+    parser.add_argument(
+        "--client",
+        choices=("codex", "claude", "antigravity", "both", "all"),
+        default="both",
+    )
     parser.add_argument("--source", choices=("headless", "browser", "app"), default="browser")
     parser.add_argument("--protocol-only", action="store_true", help="Verify client discovery and missing-auth errors without launching Chrome")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/teams-mcp")
@@ -156,7 +235,11 @@ def main():
         parser.error("Build the binary first: cargo build --release --locked")
     private = ROOT / ".private"
     private.mkdir(mode=0o700, exist_ok=True)
-    clients = ("codex", "claude") if args.client == "both" else (args.client,)
+    client_groups = {
+        "both": ("codex", "claude"),
+        "all": ("codex", "claude", "antigravity"),
+    }
+    clients = client_groups.get(args.client, (args.client,))
     with tempfile.TemporaryDirectory(prefix="client-smoke-", dir=private) as directory:
         passed = [run_client(client, args.source, args.binary.resolve(), Path(directory), args.protocol_only) for client in clients]
     return 0 if all(passed) else 1
