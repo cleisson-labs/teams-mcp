@@ -321,6 +321,12 @@ pub fn message(
     if truncated {
         fields.insert("truncated".into(), json!(true));
     }
+    if text(response, "messagetype") != "Text" {
+        let images = extract_images(text(response, "content"));
+        if !images.is_empty() {
+            fields.insert("images".into(), json!(images));
+        }
+    }
     enrich(fields, &response["properties"]);
     Ok(value)
 }
@@ -366,7 +372,7 @@ fn enrich(fields: &mut Map<String, Value>, properties: &Value) {
             fields.insert(name.into(), json!(value));
         }
     }
-    if !text(properties, "edittime").is_empty() {
+    if id_text(&properties["edittime"]).is_some() {
         fields.insert("edited".into(), json!(true));
     }
     if let Some(quoted) = embedded(&properties["qtdMsgs"])
@@ -683,6 +689,82 @@ pub fn shared_files(response: &Value, conversation: &str) -> Result<Value, Strin
     )
 }
 
+pub fn all_files(response: &Value, conversation: &str) -> Result<Value, String> {
+    let items = response
+        .get("Items")
+        .or_else(|| response.get("value"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Teams AllFiles response has an incompatible shape".to_owned())?;
+    let mut files = Vec::new();
+    let mut links = Vec::new();
+    for item in items {
+        let kind = text(item, "ItemType");
+        let shared_by = first_text(
+            item,
+            &[
+                "SenderDisplayName",
+                "SharedByDisplayName",
+                "Author",
+                "SharedBy",
+            ],
+        );
+        let time = first_text(
+            item,
+            &[
+                "SharedDateTime",
+                "LastModifiedTime",
+                "Timestamp",
+                "CreatedDateTime",
+            ],
+        );
+        let message_id = id_text(&item["MessageId"]);
+        if kind.eq_ignore_ascii_case("Link") {
+            let link_data = &item["LinkData"];
+            let url = first_text(link_data, &["Url", "WebUrl"]);
+            if !url.is_empty() {
+                links.push(json!({
+                    "url": url,
+                    "title": first_text(link_data, &["Title", "Name"]),
+                    "sharedBy": shared_by,
+                    "time": time,
+                    "messageId": message_id,
+                }));
+            }
+            continue;
+        }
+        let file_data = if item["FileData"].is_object() {
+            &item["FileData"]
+        } else {
+            item
+        };
+        let url = first_text(file_data, &["WebUrl", "ShareUrl", "FileUrl"]);
+        if url.is_empty() && text(file_data, "FileName").is_empty() {
+            continue;
+        }
+        files.push(json!({
+            "name": first_text(file_data, &["FileName", "Title", "Name"]),
+            "type": first_text(file_data, &["FileExtension", "FileType"]),
+            "url": url,
+            "fileUrl": first_text(file_data, &["FileUrl"]),
+            "previewUrl": first_text(file_data, &["PreviewUrl"]),
+            "size": file_data.get("SizeInBytes").and_then(Value::as_u64),
+            "sharedBy": shared_by,
+            "time": time,
+            "messageId": message_id,
+        }));
+    }
+    let next_cursor = first_text(response, &["SkipToken", "skipToken"]);
+    let next_cursor = (!next_cursor.is_empty()).then_some(next_cursor);
+    Ok(json!({
+        "conversationId": conversation,
+        "indexed": true,
+        "files": files,
+        "links": links,
+        "returned": files.len() + links.len(),
+        "nextCursor": next_cursor,
+    }))
+}
+
 /// Read position of a conversation with messages newer than it, from someone else.
 enum ReadState<'a> {
     Read,
@@ -850,7 +932,11 @@ fn plain_text(html: &str) -> String {
         append_html_text(&mut text, &remaining[..start]);
         remaining = &remaining[start..];
         if let Some((length, name)) = html_tag(remaining) {
-            append_tag_boundary(&mut text, &name);
+            if name == "img" && !remaining.starts_with("</") {
+                append_img_placeholder(&mut text, &remaining[..length]);
+            } else {
+                append_tag_boundary(&mut text, &name);
+            }
             remaining = &remaining[length..];
         } else {
             text.push('<');
@@ -858,15 +944,159 @@ fn plain_text(html: &str) -> String {
         }
     }
     append_html_text(&mut text, remaining);
-    text.replace("&nbsp;", " ")
+    decode_entities(&text).trim().to_owned()
+}
+
+fn decode_entities(value: &str) -> String {
+    value
+        .replace("&nbsp;", " ")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
-        .trim()
-        .to_owned()
+}
+
+fn html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+        {
+            i += 1;
+        }
+        let name = &tag[start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let slice = &tag[vstart..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                slice
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &tag[vstart..i]
+            };
+            if name.eq_ignore_ascii_case(attr_name) {
+                return Some(decode_entities(val));
+            }
+        }
+    }
+    None
+}
+
+fn append_img_placeholder(output: &mut String, tag: &str) {
+    let itemtype = html_attr(tag, "itemtype").unwrap_or_default();
+    let alt = html_attr(tag, "alt")
+        .or_else(|| html_attr(tag, "title"))
+        .unwrap_or_default();
+    let alt = alt.trim();
+    let src = html_attr(tag, "src").unwrap_or_default();
+    if itemtype.ends_with("/Emoji") {
+        if !alt.is_empty() {
+            output.push_str(alt);
+        }
+        return;
+    }
+    if itemtype.ends_with("/CustomEmoji") {
+        if !alt.is_empty() {
+            output.push(':');
+            output.push_str(alt);
+            output.push(':');
+        }
+        return;
+    }
+    if itemtype.ends_with("/Giphy") || src.contains("giphy.com") {
+        if alt.is_empty() {
+            output.push_str("[GIF]");
+        } else {
+            output.push_str("[GIF: ");
+            output.push_str(alt);
+            output.push(']');
+        }
+        return;
+    }
+    if parse_ams_image_urls(&src).is_some() {
+        if alt.is_empty() || alt.eq_ignore_ascii_case("image") {
+            output.push_str("[image]");
+        } else {
+            output.push_str("[image: ");
+            output.push_str(alt);
+            output.push(']');
+        }
+    }
+}
+
+fn parse_ams_image_urls(raw: &str) -> Option<(String, String, String)> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !crate::media::is_ams_host(host) {
+        return None;
+    }
+    let (prefix, object_id) = crate::media::parse_ams_object_prefix(url.path())?;
+    let origin = url.origin().ascii_serialization();
+    Some((
+        format!("{origin}{prefix}/views/imgpsh_fullsize"),
+        format!("{origin}{prefix}/views/imgo"),
+        object_id,
+    ))
+}
+
+fn extract_images(html: &str) -> Vec<Value> {
+    let mut images = Vec::new();
+    let mut seen = Vec::new();
+    let mut remaining = html;
+    while let Some(start) = remaining.find('<') {
+        remaining = &remaining[start..];
+        if let Some((length, name)) = html_tag(remaining) {
+            if name == "img" && !remaining.starts_with("</") {
+                let tag = &remaining[..length];
+                if let Some(src) = html_attr(tag, "src")
+                    && let Some((full_url, preview_url, object_id)) = parse_ams_image_urls(&src)
+                    && !seen.contains(&object_id)
+                {
+                    seen.push(object_id);
+                    let alt = html_attr(tag, "alt")
+                        .map(|a| a.trim().to_owned())
+                        .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("image"));
+                    images.push(json!({
+                        "url": full_url,
+                        "previewUrl": preview_url,
+                        "alt": alt,
+                    }));
+                }
+            }
+            remaining = &remaining[length..];
+        } else {
+            remaining = &remaining[1..];
+        }
+    }
+    images
 }
 
 fn html_tag(source: &str) -> Option<(usize, String)> {

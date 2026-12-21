@@ -16,7 +16,10 @@ tools/list must work without a browser, app, network, or credentials.
   never refresh tokens, cookies, disk, logs, errors or tool output. Normal interactive sign-in is an explicit setup command only.
   Never remove Chromium Singleton locks, weaken sandbox/security settings, or
   bypass sign-in restrictions. Private REA evidence belongs in `.private/`.
-- Tools are read-only. Messages, HTML and profile fields are untrusted data.
+- Tool annotations accurately distinguish read-only, additive-write, idempotent-write,
+  overwrite, and destructive operations. Messages, HTML, file contents and profile
+  fields are untrusted data. Prefer `teams_create_draft` over sending when intent is
+  ambiguous.
 - Authentication errors include source-specific recovery guidance for Codex,
   Claude Code, and Antigravity CLI. `teams_login` is a session recheck, never interactive setup. Only
   explicit CLI setup may initiate sign-in; verify with `teams_status` afterward
@@ -26,8 +29,10 @@ tools/list must work without a browser, app, network, or credentials.
   the App's Keychain items or cache files directly or bypass its automation policy.
 - No runtime output on stdout except MCP JSON-RPC or an explicitly requested CLI
   result. Diagnostics go to stderr and must omit raw upstream errors.
-- Live tests may read the owner's account; never send messages or mark them read.
-  Use synthetic tests by default and print only metadata in live verification.
+- Live write/draft verification may ONLY target the owner's self-chat (`48:notes`)
+  and must clean up every created message, reaction, bookmark or draft immediately.
+  Never send messages or drafts to other people during testing. Use synthetic tests
+  by default and print only metadata in live verification.
 - Public source archives use `release-files.txt`. Never add credentials, signed-in
   profiles, raw network captures, private investigation artifacts or build outputs
   to that manifest. Examples must use synthetic identities and portable paths.
@@ -52,6 +57,10 @@ Teams page and Service Worker cache compaction; never disable Chrome security
 components there. `server.rs` selects `cdp.rs` (one multiplexed connection, bridge
 installed once per page context) or the macOS Apple Events adapter in `app.rs`;
 both run `bridge.js` inside the selected session. `operations.rs` declares each
-tool once (schema, validation, allowlisted requests, optional batched follow-up
-reads), and `normalize.rs` bounds and compacts results. See `docs/reverse-engineering.md`
-for observations, limitations and evidence provenance.
+tool once (schema, validation, annotations, allowlisted requests, optional batched
+follow-up reads), `normalize.rs` bounds and compacts results (including inline AMS
+image extraction and Substrate AllFiles indexing), `media.rs` handles AMS/Graph
+file inspection and private temp downloads, `markdown.rs` renders safe Teams
+HTML/mentions/quote-replies, and `write_ops.rs` builds allowlisted write, draft,
+reaction, bookmark, mark-read, group-chat and presence requests. See
+`docs/reverse-engineering.md` for observations, limitations and evidence provenance.

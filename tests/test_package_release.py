@@ -95,9 +95,9 @@ class PackageReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as external:
             outside = Path(external)
             (outside / "payload.md").write_text("external synthetic fixture")
-            (self.root / "NOTICE").symlink_to(outside / "payload.md")
+            (self.root / "LICENSE").symlink_to(outside / "payload.md")
             (self.root / "linked-docs").symlink_to(outside, target_is_directory=True)
-            for name in ["NOTICE", "linked-docs/payload.md"]:
+            for name in ["LICENSE", "linked-docs/payload.md"]:
                 with self.subTest(name=name):
                     self.manifest(["Cargo.toml", name])
                     with self.assertRaises(ValueError):

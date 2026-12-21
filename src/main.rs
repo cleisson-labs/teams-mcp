@@ -25,7 +25,7 @@ Headless: TEAMS_BROWSER_PROFILE, TEAMS_BROWSER_BINARY, TEAMS_BROWSER (chrome|edg
   TEAMS_BROWSER_IDLE_SECS, TEAMS_BROWSER_FREEZE_SECS, TEAMS_BROWSER_CACHE_LIMIT_MB, TEAMS_BROWSER_LEAN, TEAMS_PREWARM.
 Existing browser: TEAMS_CDP_URL, TEAMS_CDP_PORT_FILE, TEAMS_TARGET_ID, TEAMS_HIDDEN_TAB.
 App (macOS): TEAMS_APP_WINDOW_ID, TEAMS_APP_CDP_URL.
-All tools are read-only. See README.md for setup and platform limitations.";
+Supports read, media/file inspection, native drafts, messaging, reactions, saved messages, mark-read, group chats and presence. See README.md for setup and platform limitations.";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {

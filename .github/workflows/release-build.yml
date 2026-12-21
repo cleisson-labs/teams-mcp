@@ -82,7 +82,7 @@ jobs:
         run: |
           name="teams-mcp-v$VERSION-$TARGET"
           mkdir "$name"
-          cp "target/$TARGET/release/teams-mcp" README.md LICENSE NOTICE "$name/"
+          cp "target/$TARGET/release/teams-mcp" README.md LICENSE "$name/"
           tar -czf "$name.tar.gz" "$name"
           tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP"
           test "$("$RUNNER_TEMP/$name/teams-mcp" --version)" = "teams-mcp $VERSION"

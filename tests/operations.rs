@@ -1,10 +1,8 @@
-#[path = "../src/normalize.rs"]
-mod normalize;
-#[path = "../src/operations.rs"]
-mod operations;
-
-use operations::{Operation, tools};
 use serde_json::{Value, json};
+use teams_mcp::{
+    normalize,
+    operations::{self, Operation, tools},
+};
 
 #[test]
 fn short_search_messages_and_source_identifiers_are_preserved() {
@@ -73,6 +71,7 @@ fn invalid_and_unbounded_arguments_are_rejected() {
         .is_err()
     );
     assert!(Operation::parse("teams_delete_message", json!({})).is_err());
+    assert!(Operation::parse("teams_nonexistent_tool", json!({})).is_err());
 }
 
 #[test]
@@ -138,12 +137,31 @@ fn unread_reports_missing_horizons_as_unknown_and_bounds_coverage() {
 }
 
 #[test]
-fn exposed_tools_describe_read_only_strict_object_schemas() {
+fn exposed_tools_describe_strict_object_schemas_and_accurate_annotations() {
     let tools = tools();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 32);
+    let write_names = [
+        "teams_send_message",
+        "teams_update_message",
+        "teams_delete_message",
+        "teams_create_draft",
+        "teams_update_draft",
+        "teams_delete_draft",
+        "teams_add_reaction",
+        "teams_remove_reaction",
+        "teams_mark_read",
+        "teams_save_message",
+        "teams_unsave_message",
+        "teams_create_group_chat",
+    ];
     for tool in tools {
         let json = serde_json::to_value(tool).unwrap();
-        assert_eq!(json["annotations"]["readOnlyHint"], true);
+        let name = json["name"].as_str().unwrap();
+        let expected_ro = !write_names.contains(&name);
+        assert_eq!(
+            json["annotations"]["readOnlyHint"], expected_ro,
+            "unexpected readOnlyHint for {name}"
+        );
         assert_eq!(json["inputSchema"]["type"], "object");
         assert_eq!(json["inputSchema"]["additionalProperties"], false);
     }
@@ -851,4 +869,129 @@ fn new_feed_tools_fail_on_changed_shapes() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn message_normalization_extracts_ams_images_and_preserves_inline_media_markers() {
+    let raw = json!({
+        "id": "1700000000001",
+        "messagetype": "RichText/Html",
+        "from": "https://amer.ng.msg.teams.microsoft.com/v1/users/ME/contacts/8:orgid:abc",
+        "imdisplayname": "Example User",
+        "originalarrivaltime": "2026-12-20T10:00:00Z",
+        "content": "<p>See screenshot <img src=\"https://us-api.asm.skype.com/v1/objects/0-eus-d1-abc123/views/imgo\" alt=\"dashboard\"> <img itemtype=\"http://schema.skype.com/Emoji\" alt=\"👍\"> <img itemtype=\"http://schema.skype.com/Giphy\" alt=\"party\"></p>"
+    });
+    let msg = normalize::message(
+        &raw,
+        "19:chat@thread.v2",
+        &normalize::Options::default(),
+        true,
+    )
+    .unwrap();
+    let text = msg["content"].as_str().unwrap();
+    assert!(text.contains("[image: dashboard]"), "content={text}");
+    assert!(text.contains("👍"), "content={text}");
+    assert!(text.contains("[GIF: party]"), "content={text}");
+    let images = msg["images"]
+        .as_array()
+        .expect("images should be extracted");
+    assert_eq!(images.len(), 1);
+    assert_eq!(
+        images[0]["url"],
+        "https://us-api.asm.skype.com/v1/objects/0-eus-d1-abc123/views/imgpsh_fullsize"
+    );
+    assert_eq!(
+        images[0]["previewUrl"],
+        "https://us-api.asm.skype.com/v1/objects/0-eus-d1-abc123/views/imgo"
+    );
+    assert_eq!(images[0]["alt"], "dashboard");
+
+    // Plain message without images omits the `images` field.
+    let plain = json!({
+        "id": "1700000000002",
+        "messagetype": "Text",
+        "from": "8:orgid:abc",
+        "content": "just text"
+    });
+    let plain_msg = normalize::message(
+        &plain,
+        "19:chat@thread.v2",
+        &normalize::Options::default(),
+        false,
+    )
+    .unwrap();
+    assert!(plain_msg.get("images").is_none());
+}
+
+#[test]
+fn get_message_requests_message_properties_view_and_accepts_numeric_edittime() {
+    let op = Operation::parse(
+        "teams_get_message",
+        json!({"conversationId": "48:notes", "messageId": "1700000000123"}),
+    )
+    .unwrap();
+    let req = &op.requests()[0];
+    assert_eq!(
+        query(req, "view").as_deref(),
+        Some("msnp24Equivalent|supportsMessageProperties")
+    );
+    let msg = op
+        .finish(
+            vec![json!({
+                "id": "1700000000123",
+                "messagetype": "Text",
+                "content": "edited text",
+                "properties": {
+                    "edittime": 1700000000999u64,
+                    "emotions": [{"key": "like", "users": [{"mri": "8:orgid:abc"}]}]
+                }
+            })],
+            &Value::Null,
+        )
+        .unwrap();
+    assert_eq!(msg["edited"], true);
+    assert_eq!(msg["reactions"]["like"], 1);
+}
+
+#[test]
+fn all_files_normalizes_substrate_indexed_items() {
+    let response = json!({
+        "Items": [
+            {
+                "ItemType": "File",
+                "MessageId": "1700000000100",
+                "SenderDisplayName": "Alice",
+                "SharedDateTime": "2026-12-20T12:00:00Z",
+                "FileData": {
+                    "FileName": "Q4-plan.xlsx",
+                    "FileExtension": "xlsx",
+                    "WebUrl": "https://contoso-my.sharepoint.com/personal/alice/Documents/Q4-plan.xlsx",
+                    "FileUrl": "https://contoso-my.sharepoint.com/personal/alice/Documents/Q4-plan.xlsx",
+                    "PreviewUrl": ""
+                }
+            },
+            {
+                "ItemType": "Link",
+                "MessageId": "1700000000200",
+                "SenderDisplayName": "Bob",
+                "SharedDateTime": "2026-12-20T13:00:00Z",
+                "LinkData": {
+                    "Url": "https://example.test/docs",
+                    "Title": "Docs"
+                }
+            }
+        ],
+        "SkipToken": "next-page-token"
+    });
+    let out = normalize::all_files(&response, "19:chat@thread.v2").unwrap();
+    let out = normalize::compact(out);
+    assert_eq!(out["indexed"], true);
+    assert_eq!(out["files"][0]["name"], "Q4-plan.xlsx");
+    assert_eq!(out["files"][0]["type"], "xlsx");
+    assert_eq!(
+        out["files"][0]["url"],
+        "https://contoso-my.sharepoint.com/personal/alice/Documents/Q4-plan.xlsx"
+    );
+    assert_eq!(out["links"][0]["url"], "https://example.test/docs");
+    assert_eq!(out["nextCursor"], "next-page-token");
 }

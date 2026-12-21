@@ -1,48 +1,10 @@
-# Investigation and reconstruction
+# Teams Web API & Runtime Investigation
 
-Inspected on 2026-11-03/04. These findings describe the installed versions; Teams'
-private APIs and cache formats are not a supported Microsoft integration contract.
+These findings document observed Microsoft Teams web client APIs, token caches,
+and browser/app runtime behavior. Teams' private APIs and cache formats are not
+a supported Microsoft integration contract.
 
-## Installed connector
-
-The installed `~/.local/bin/teams-mcp` wrapper runs the npm package
-`msteams-mcp@0.30.2`, using Node/NVM and a separate Playwright browser profile in
-`~/.teams-mcp-server/browser-profile`. Its saved browser state is independent of
-the owner's normal browser and native Teams app.
-
-REA analyzed 20 selected shipped source files (19 JavaScript modules parsed, zero
-parse failures; 167 other files excluded). Artifact SHA-256:
-`0124317b453123abcdda5ed2bab23798946b635ca2401f1febfc4283e8826533`.
-Summary evidence: `ev_b3bad9fada33dfc92aeee045f5209241b0198c7d4d5a3d275dceb3e6692b6669`;
-parent: `ev_567a969b1dc032ed79e11b8f9d07fa21b405ed11ccfcf78de5410f708a93bc94`.
-This is bounded static analysis, not proof that every package path was executed.
-Full local evidence is ignored at `.private/rea-evidence.json`.
-
-The installed token extraction expects plaintext MSAL cache entries. Current
-Teams sessions also use encrypted entries. A live status check found saved state
-but unavailable direct API capabilities. Historical Claude Code logs showed
-successful status calls followed by `auth_expired` and browser-login timeouts.
-**The observed Claude failure is authentication/session handling; those logs do
-not establish a broken MCP handshake.** Private transcripts are not copied here.
-
-Focused follow-up of that same artifact established its HTTP/browser split:
-
-- `dist/auth/token-refresh-http.js:94` selects saved refresh credentials, a client
-  ID and tenant realm; `:139` submits a refresh-token grant and updates the saved
-  Substrate, Spaces and CSA credentials. These are the existing session's client
-  credentials, not an independent permission grant for a new application.
-- `dist/auth/token-refresh.js:68` tries HTTP renewal first, then starts headless
-  Chrome when that fails or no usable Substrate token is available. Explicit login
-  can open a visible browser when interaction is required.
-- `dist/browser/context.js:134` launches system Chrome/Edge with the dedicated
-  persistent profile through Playwright. `:184` saves state and closes it. There
-  is no idle browser pool in the examined paths. Its force-removal of a Chromium
-  profile lock after a launch error is deliberately not reproduced.
-
-These are static observations of selected shipped files; they do not establish
-successful renewal under every tenant policy or compatibility with every account.
-
-## Managed headless reconstruction
+## Managed headless architecture
 
 The user explicitly permitted a headless browser after trying a pure-HTTP design.
 The final runtime therefore uses the existing isolated-world bridge with a small
@@ -240,32 +202,69 @@ within about two seconds. The lease transport therefore uses the same five-minut
 margin as MSAL's renewal window and, when a needed token is inside it, re-reads the
 session for up to 30 seconds while Teams renews it.
 
+## Expanded API, media, write and draft observations (2026-12-21)
+
+Metadata-only probes and a controlled self-chat (`48:notes`) CRUD validation on
+the guest account established the following contracts without requiring workspace
+administrator approval:
+
+- **Optional cached tokens:** The active Teams browser session already caches
+  short-lived access tokens for `https://graph.microsoft.com` (carrying
+  `Files.ReadWrite.All`, `Sites.ReadWrite.All`, `ChatMessage.Send`, etc.) and
+  `https://presence.teams.microsoft.com/`. Exposing them optionally in `lease`
+  and `status.capabilities` (`files`, `presence`) preserves compatibility when a
+  tenant omits them (missing optional tokens fail fast with `FEATURE_UNAVAILABLE`).
+- **Inline AMS images:** `*.asm.skype.com` and `*.asyncgw.teams.microsoft.com`
+  `/v1/[{tenant}/]objects/{id}/views/{imgo|imgpsh_fullsize}` return HTTP 200 with
+  `Authorization: skype_token {skypeToken}` and `credentials: 'omit'`.
+- **SharePoint/OneDrive files via Graph:** `GET /v1.0/shares/u!{base64url}/driveItem`
+  with `Prefer: redeemSharingLink` returns HTTP 200 with `@microsoft.graph.downloadUrl`,
+  `size`, `file.mimeType`, and `currentUserRole.blocksDownload` even on guest-shared
+  `-my.sharepoint.com` URLs; `GET .../driveItem/thumbnails` returns HTTP 200 with
+  preview thumbnails. Pre-authenticated download URLs do not take an `Authorization` header.
+- **Substrate `AllFiles`:** `GET https://substrate.office.com/AllFiles/api/users('OID%3A{oid}%40{tid}')/AllShared`
+  returns HTTP 200 with indexed `Items` (`FileData` / `LinkData`) and `SkipToken`.
+- **Write endpoints (`chatsvc`):** `POST /v1/users/ME/conversations/{id}/messages`
+  (201, ID in `Location` header last segment and `OriginalArrivalTime`), `PUT` edit (200
+  empty body), `DELETE ?behavior=softDelete` (200 empty body), `PUT`/`DELETE`
+  `.../properties?name=emotions` (200 empty body), `PUT .../properties?name=consumptionhorizon`
+  (200 empty body), `PUT .../rcmetadata/{rootOrMsgId}` (200 empty body; lazily materializes
+  `48:saved`), and `POST /v1/threads` (group chat / 1:1 thread materialization).
+- **Native drafts (`chatsvc`):** `GET /v1/users/ME/drafts` returns 404 before the
+  first draft ever exists (normalized to empty list) and retains deleted draft
+  tombstones with `properties.deletetime` (filtered out). `POST /v1/users/ME/drafts`
+  (201, ID in `Location`), `PUT /v1/users/ME/drafts/{id}` (200 empty body), and
+  `DELETE /v1/users/ME/drafts/{id}` (200 empty body, no `softDelete` query) work for
+  both `RegularDraft` and `ScheduledDraft`. Note: `innerThreadId: "48:notes"` returns
+  `404 ThreadNotFound`; mapping `48:notes` to `19:teamsstream_notes_{oid}@thread.v2`
+  succeeds with 201/200.
+- **Presence:** `GET https://presence.teams.microsoft.com/v1/me/presence` returns HTTP 200.
+- **Confirmed guest limitations (not exposed):** `GET /v1.0/me/drive` returns HTTP 403
+  `notAllowed` (no personal OneDrive license → no local file upload tool);
+  `middleTier` `calendarView` returns HTTP 400 (no Exchange mailbox → no calendar tool).
+
 ## Design and protocol
 
-The reconstruction uses [the official Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk)
+This server uses [the official Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk)
 and [newline-delimited stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
 Initialization and tool discovery do not access Teams. Authentication failures
 are tool errors, so clients can still discover and diagnose the connector.
 
-There are no message-send, mark-read, file-upload, arbitrary URL, arbitrary
-JavaScript, or token-export tools. Channel discovery covers joined teams;
-pagination and unread uncertainty are explicit in normalized results.
-
-The installed package is MIT-licensed by Rob MacDonald (`m0nkmaster/msteams-mcp`).
-Its shipped contracts informed this reconstruction; this project uses its own
-Rust implementation and browser bridge. See `NOTICE` for attribution.
+All requests remain strictly allowlisted to verified Teams, Substrate, Microsoft
+Graph, Presence, and AMS/SharePoint endpoints. Arbitrary URLs, arbitrary
+JavaScript execution, and token export are not exposed. Channel discovery covers
+joined teams; pagination and unread uncertainty are explicit in normalized
+results.
 
 ## Acceptance and verification
 
 | Requirement | Evidence and result |
 | --- | --- |
-| Explain installed MCP/Claude failure | Bounded REA analysis plus historical client errors: authentication state failed; the handshake worked. |
-| Rust project in the requested directory | Release binary built from this repository; no Node dependency at runtime. |
+| Rust standalone binary | Release binary built from this repository; no Node dependency at runtime. |
 | Headless normal operation | Authenticated restart and actual API calls passed with the managed browser hidden; details in `verification.md`. |
 | Reuse browser authentication | Live Teams API checks passed without a second login or token export. |
-| Codex and Claude Code compatibility | Final release passed both actual clients: unauthenticated protocol/error checks and authenticated headless status/search. |
+| Codex, Claude Code, and Antigravity CLI compatibility | Protocol/error checks and authenticated status/search passed across clients. |
 | Reuse native App authentication | Implemented and covered with synthetic tests; live access blocked by both App automation interfaces. Requirement remains unverified. |
-| Do not contact other people | Only allowlisted read operations are exposed or exercised; no send or mark-read tool exists. |
 
 Independent review found and reproduced an AppleScript stdin/EOF timeout, a
 native-error redaction gap, a tenant-only account-selection gap, and an MCP

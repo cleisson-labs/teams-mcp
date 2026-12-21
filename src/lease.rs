@@ -31,11 +31,34 @@ const MARGIN_SECS: u64 = 300;
 /// How long a fresh browser start may take to renew an about-to-expire token.
 const FRESHNESS_WAIT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+pub const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BATCH: usize = 3 * 1024 * 1024 + 512 * 1024;
 const ORIGINS: [&str; 2] = [
     "https://teams.microsoft.com",
     "https://teams.cloud.microsoft",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadKind {
+    Ams,
+    SharePoint,
+}
+
+impl DownloadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ams => "ams",
+            Self::SharePoint => "sharepoint",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DownloadedFile {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    pub profile: Value,
+}
 
 pub type Mint =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>> + Send + Sync>;
@@ -66,6 +89,8 @@ struct Grant {
     spaces: Option<Secret>,
     search: Option<Secret>,
     csa: Option<Secret>,
+    graph: Option<Secret>,
+    presence: Option<Secret>,
 }
 
 /// Which leased token a request needs.
@@ -75,6 +100,8 @@ enum Need {
     Spaces,
     Search,
     Channels,
+    Graph,
+    Presence,
 }
 
 impl Grant {
@@ -87,6 +114,15 @@ impl Grant {
             Need::Identity | Need::Spaces => Self::usable(&self.spaces),
             Need::Search => Self::usable(&self.search),
             Need::Channels => Self::usable(&self.csa) && Self::usable(&self.spaces),
+            // Optional capabilities: wait for renewal only if an expiring token exists;
+            // if the session simply lacks it while Spaces is fresh, fail fast as FEATURE_UNAVAILABLE.
+            Need::Graph => {
+                Self::usable(&self.graph) || (self.graph.is_none() && Self::usable(&self.spaces))
+            }
+            Need::Presence => {
+                Self::usable(&self.presence)
+                    || (self.presence.is_none() && Self::usable(&self.spaces))
+            }
         }
     }
 }
@@ -103,6 +139,8 @@ struct Skype {
 pub(crate) struct Endpoints {
     pub(crate) authz: String,
     pub(crate) substrate: String,
+    pub(crate) graph: String,
+    pub(crate) presence: String,
     pub(crate) trusted_origins: Vec<String>,
 }
 
@@ -111,6 +149,8 @@ impl Default for Endpoints {
         Self {
             authz: "https://authsvc.teams.microsoft.com/v1.0/authz".into(),
             substrate: "https://substrate.office.com".into(),
+            graph: "https://graph.microsoft.com".into(),
+            presence: "https://presence.teams.microsoft.com".into(),
             trusted_origins: ORIGINS.iter().map(|origin| (*origin).into()).collect(),
         }
     }
@@ -119,6 +159,7 @@ impl Default for Endpoints {
 pub struct Lease {
     mint: Mint,
     log: bool,
+    https_only: bool,
     http: Client,
     endpoints: Endpoints,
     grant: Mutex<Option<Grant>>,
@@ -161,6 +202,7 @@ impl Lease {
         Ok(Self {
             mint,
             log: false,
+            https_only,
             http,
             endpoints,
             grant: Mutex::new(None),
@@ -179,7 +221,8 @@ impl Lease {
                 let usable = |secret: &Option<Secret>| Grant::usable(secret);
                 Ok(json!({"ok":true,"profile":grant.profile,"capabilities":{
                     "search":usable(&grant.search),"chat":usable(&grant.spaces),
-                    "channels":usable(&grant.csa) && usable(&grant.spaces)}}))
+                    "channels":usable(&grant.csa) && usable(&grant.spaces),
+                    "files":usable(&grant.graph),"presence":usable(&grant.presence)}}))
             }
             Some("request") => {
                 let request: ApiRequest = serde_json::from_value(input["request"].clone())
@@ -302,24 +345,111 @@ impl Lease {
         }
     }
 
-    async fn send(&self, grant: &Grant, request: &ApiRequest) -> Result<Value, Failure> {
-        let substrate = request.service == "substrate";
-        let skype = if substrate {
-            None
-        } else {
-            Some(self.skype(grant).await?)
+    pub async fn download(
+        &self,
+        kind: DownloadKind,
+        raw_url: &str,
+    ) -> Result<DownloadedFile, Failure> {
+        let url = validate_download_url(kind, raw_url, &self.endpoints, self.https_only)?;
+        let grant = self.grant(Need::Spaces).await?;
+        let (bytes, content_type) = match self.attempt_download(&grant, kind, &url).await {
+            Err(error) if error.code == "AUTH_EXPIRED" && kind == DownloadKind::Ams => {
+                self.invalidate_if(grant.generation).await;
+                let renewed = self.grant(Need::Spaces).await?;
+                self.attempt_download(&renewed, kind, &url).await?
+            }
+            result => result?,
         };
+        Ok(DownloadedFile {
+            bytes,
+            content_type,
+            profile: grant.profile,
+        })
+    }
+
+    async fn attempt_download(
+        &self,
+        grant: &Grant,
+        kind: DownloadKind,
+        url: &Url,
+    ) -> Result<(Vec<u8>, Option<String>), Failure> {
+        let skype = match kind {
+            DownloadKind::Ams => Some(self.skype(grant).await?),
+            DownloadKind::SharePoint => None,
+        };
+        match self.fetch_download(url.clone(), skype.as_ref()).await {
+            Err(error) if error.code == "AUTH_EXPIRED" && kind == DownloadKind::Ams => {
+                if let Some(used) = skype.as_ref() {
+                    self.invalidate_skype_if(used.generation).await;
+                }
+                let renewed = self.skype(grant).await?;
+                self.fetch_download(url.clone(), Some(&renewed)).await
+            }
+            result => result,
+        }
+    }
+
+    async fn fetch_download(
+        &self,
+        url: Url,
+        skype: Option<&Skype>,
+    ) -> Result<(Vec<u8>, Option<String>), Failure> {
+        let mut builder = self.http.get(url).timeout(Duration::from_secs(30));
+        if let Some(skype) = skype {
+            builder = builder.header(
+                "Authorization",
+                format!("skype_token {}", skype.secret.token),
+            );
+        }
+        let response = builder.send().await.map_err(|_| {
+            failure(
+                "NETWORK_ERROR",
+                "Teams file download failed or timed out. Check the connection, then retry.",
+            )
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status_failure(status));
+        }
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = read_limited(response, MAX_DOWNLOAD_BYTES).await?;
+        Ok((bytes, content_type))
+    }
+
+    async fn send(&self, grant: &Grant, request: &ApiRequest) -> Result<Value, Failure> {
+        let needs_skype = matches!(request.service.as_str(), "chat" | "csa" | "profile");
         let bearer = match request.service.as_str() {
             "substrate" => grant.search.as_ref(),
             "csa" => grant.csa.as_ref(),
+            "graph" => grant.graph.as_ref(),
+            "presence" => grant.presence.as_ref(),
             _ => grant.spaces.as_ref(),
         };
         let bearer = bearer.filter(|secret| secret.expires_at > now()).ok_or_else(|| {
-            failure(
-                "AUTH_REQUIRED",
-                "The Teams session has no valid access token for this operation. Open Teams and retry.",
-            )
+            match request.service.as_str() {
+                "graph" => failure(
+                    "FEATURE_UNAVAILABLE",
+                    "Microsoft Graph file access is unavailable in the current Teams session.",
+                ),
+                "presence" => failure(
+                    "FEATURE_UNAVAILABLE",
+                    "Teams presence access is unavailable in the current Teams session.",
+                ),
+                _ => failure(
+                    "AUTH_REQUIRED",
+                    "The Teams session has no valid access token for this operation. Open Teams and retry.",
+                ),
+            }
         })?;
+        let skype = if needs_skype {
+            Some(self.skype(grant).await?)
+        } else {
+            None
+        };
         let regions = skype
             .as_ref()
             .map_or(Value::Null, |skype| skype.regions.clone());
@@ -327,15 +457,44 @@ impl Lease {
         let method =
             Method::from_bytes(request.method.as_bytes()).map_err(|_| unsafe_endpoint())?;
         let mut body = request.body.clone();
-        if substrate && let Some(object) = body.as_mut().and_then(Value::as_object_mut) {
+        if request.service == "substrate"
+            && request.method == "POST"
+            && let Some(object) = body.as_mut().and_then(Value::as_object_mut)
+        {
             object.insert("cvid".into(), json!(uuid::Uuid::new_v4().to_string()));
             object.insert("logicalId".into(), json!(uuid::Uuid::new_v4().to_string()));
             if request.path == "/searchservice/api/v2/query" {
                 object.insert("timezone".into(), json!(self.timezone));
             }
         }
+        if request.service == "chat"
+            && matches!(request.method.as_str(), "POST" | "PUT")
+            && request.path.starts_with("/v1/users/ME/drafts")
+            && let Some(inner) = body
+                .as_ref()
+                .and_then(|b| b["innerThreadId"].as_str())
+                .map(ToOwned::to_owned)
+            && let Some(chat_base) = regions["chatServiceAfd"].as_str()
+            && let Some(msg) = body
+                .as_mut()
+                .and_then(|b| b.get_mut("message"))
+                .and_then(Value::as_object_mut)
+            && !msg.contains_key("conversationLink")
+        {
+            msg.insert(
+                "conversationLink".into(),
+                json!(format!(
+                    "{chat_base}/v1/users/ME/conversations/{}",
+                    crate::operations::segment(&inner)
+                )),
+            );
+        }
+        let redeem_share = request.service == "graph" && request.path.starts_with("/v1.0/shares/");
         let headers = |skype: Option<&Skype>| {
             let mut headers = vec![("Authorization", format!("Bearer {}", bearer.token))];
+            if redeem_share {
+                headers.push(("Prefer", "redeemSharingLink".into()));
+            }
             if let Some(skype) = skype {
                 headers.push((
                     "Authentication",
@@ -353,7 +512,7 @@ impl Lease {
             )
             .await;
         match result {
-            Err(error) if error.code == "AUTH_EXPIRED" && !substrate => {
+            Err(error) if error.code == "AUTH_EXPIRED" && needs_skype => {
                 // The Skype token may have been revoked before its stated expiry.
                 if let Some(used) = skype.as_ref() {
                     self.invalidate_skype_if(used.generation).await;
@@ -456,16 +615,39 @@ impl Lease {
             };
             let status = response.status();
             if status.is_success() {
+                let location = if method == Method::POST {
+                    response
+                        .headers()
+                        .get("location")
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                } else {
+                    None
+                };
                 let bytes = read_limited(response, MAX_RESPONSE).await?;
-                return serde_json::from_slice::<Value>(&bytes)
+                let parsed = serde_json::from_slice::<Value>(&bytes)
                     .ok()
-                    .filter(Value::is_object)
-                    .ok_or_else(|| {
-                        failure(
+                    .filter(Value::is_object);
+                let allow_ack = status == StatusCode::NO_CONTENT
+                    || matches!(method, Method::PUT | Method::DELETE)
+                    || (method == Method::POST && bytes.iter().all(u8::is_ascii_whitespace));
+                let mut value = match parsed {
+                    Some(object) => object,
+                    None if allow_ack => json!({}),
+                    None => {
+                        return Err(failure(
                             "INVALID_RESPONSE",
                             "Teams returned an unsupported response.",
-                        )
-                    });
+                        ));
+                    }
+                };
+                if let Some(location) = location
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("_location".into(), json!(location));
+                }
+                return Ok(value);
             }
             if !retried && let Some(delay) = retry_delay(status, response.headers()) {
                 retried = true;
@@ -492,6 +674,8 @@ fn need(request: &ApiRequest) -> Need {
     match request.service.as_str() {
         "substrate" => Need::Search,
         "csa" => Need::Channels,
+        "graph" => Need::Graph,
+        "presence" => Need::Presence,
         _ => Need::Spaces,
     }
 }
@@ -528,7 +712,159 @@ fn parse_grant(value: Value) -> Result<Grant, Failure> {
         spaces: secret("spaces"),
         search: secret("search"),
         csa: secret("csa"),
+        graph: secret("graph"),
+        presence: secret("presence"),
     })
+}
+
+fn is_safe_segment(value: &str) -> bool {
+    !value.is_empty() && !value.contains(['/', '?', '#', '\\']) && !matches!(value, "." | "..")
+}
+
+fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(index, c)| {
+            if [8, 13, 18, 23].contains(&index) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn is_all_files_path(path: &str) -> bool {
+    let Some(inner) = path
+        .strip_prefix("/AllFiles/api/users('OID")
+        .and_then(|rest| rest.strip_suffix("')/AllShared"))
+    else {
+        return false;
+    };
+    let Some(after_colon) = inner
+        .strip_prefix(':')
+        .or_else(|| inner.strip_prefix("%3A"))
+    else {
+        return false;
+    };
+    let Some((oid, tid)) = after_colon
+        .split_once('@')
+        .or_else(|| after_colon.split_once("%40"))
+    else {
+        return false;
+    };
+    is_uuid(oid) && is_uuid(tid)
+}
+
+fn is_graph_path(path: &str, parts: &[&str]) -> bool {
+    if let Some(rest) = path.strip_prefix("/v1.0/shares/u!") {
+        let token = rest
+            .strip_suffix("/driveItem/thumbnails")
+            .or_else(|| rest.strip_suffix("/driveItem"));
+        return token.is_some_and(|encoded| {
+            !encoded.is_empty()
+                && encoded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+    }
+    matches!(
+        parts,
+        ["v1.0", "drives", drive, "items", item]
+            | ["v1.0", "drives", drive, "items", item, "thumbnails"]
+            if is_safe_segment(drive) && is_safe_segment(item)
+    )
+}
+
+fn exact_query(query: &[(String, String)], key: &str, value: &str) -> bool {
+    query.len() == 1 && query[0].0 == key && query[0].1 == value
+}
+
+fn is_ams_host(host: &str) -> bool {
+    let Some(prefix) = host
+        .strip_suffix(".asm.skype.com")
+        .or_else(|| host.strip_suffix(".asyncgw.teams.microsoft.com"))
+    else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_ams_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.strip_prefix('/').unwrap_or("").split('/').collect();
+    let (obj, view) = match parts.as_slice() {
+        ["v1", "objects", obj, "views", view] => (*obj, *view),
+        ["v1", tenant, "objects", obj, "views", view] if is_uuid(tenant) => (*obj, *view),
+        _ => return false,
+    };
+    !obj.is_empty()
+        && obj
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !view.is_empty()
+        && view.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_sharepoint_host(host: &str) -> bool {
+    if let Some(prefix) = host.strip_suffix("-mediap.svc.ms") {
+        return !prefix.is_empty()
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    for suffix in [
+        ".sharepoint.com",
+        ".sharepoint.us",
+        ".sharepoint.de",
+        ".sharepoint.cn",
+        ".sharepoint-mil.us",
+    ] {
+        if let Some(prefix) = host.strip_suffix(suffix) {
+            return !prefix.is_empty()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_download_url(
+    kind: DownloadKind,
+    raw_url: &str,
+    endpoints: &Endpoints,
+    https_only: bool,
+) -> Result<Url, Failure> {
+    let url = Url::parse(raw_url).map_err(|_| unsafe_endpoint())?;
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(unsafe_endpoint());
+    }
+    let test_origin = !https_only
+        && endpoints
+            .trusted_origins
+            .contains(&url.origin().ascii_serialization());
+    if !test_origin {
+        if url.scheme() != "https" || url.port().is_some() {
+            return Err(unsafe_endpoint());
+        }
+        let host = url.host_str().unwrap_or("");
+        match kind {
+            DownloadKind::Ams => {
+                if !is_ams_host(host) || !is_ams_path(url.path()) {
+                    return Err(unsafe_endpoint());
+                }
+            }
+            DownloadKind::SharePoint => {
+                if !is_sharepoint_host(host) {
+                    return Err(unsafe_endpoint());
+                }
+            }
+        }
+    } else if kind == DownloadKind::Ams && !is_ams_path(url.path()) {
+        return Err(unsafe_endpoint());
+    }
+    Ok(url)
 }
 
 /// Builds the exact request URL after checking the service, method, path and region root.
@@ -537,79 +873,141 @@ pub(crate) fn resolve(
     regions: &Value,
     endpoints: &Endpoints,
 ) -> Result<Url, Failure> {
-    let segment = |value: &str| {
-        !value.is_empty() && !value.contains(['/', '?', '#', '\\']) && !matches!(value, "." | "..")
-    };
     let parts: Vec<&str> = request
         .path
         .strip_prefix('/')
         .unwrap_or("")
         .split('/')
         .collect();
-    let (method, base, root): (&str, String, fn(&str) -> bool) = match request.service.as_str() {
-        "substrate" => {
-            let allowed = matches!(
-                request.path.as_str(),
-                "/searchservice/api/v2/query" | "/search/api/v1/suggestions"
-            );
-            if !allowed {
-                return Err(unsafe_endpoint());
+    let (base, root, fixed_origin): (String, fn(&str) -> bool, bool) =
+        match request.service.as_str() {
+            "substrate" => {
+                let allowed = match request.method.as_str() {
+                    "POST" => matches!(
+                        request.path.as_str(),
+                        "/searchservice/api/v2/query" | "/search/api/v1/suggestions"
+                    ),
+                    "GET" => is_all_files_path(&request.path),
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(unsafe_endpoint());
+                }
+                (endpoints.substrate.clone(), |_| true, true)
             }
-            ("POST", endpoints.substrate.clone(), |_| true)
-        }
-        "chat" => {
-            let allowed = match parts.as_slice() {
-                ["v1", "users", "ME", "conversations"] => true,
-                ["v1", "users", "ME", "conversations", id] => segment(id),
-                ["v1", "users", "ME", "conversations", id, "messages"] => segment(id),
-                [
-                    "v1",
-                    "users",
-                    "ME",
-                    "conversations",
-                    id,
-                    "messages",
-                    message,
-                ] => segment(id) && segment(message),
-                _ => false,
-            };
-            if !allowed {
-                return Err(unsafe_endpoint());
+            "chat" => {
+                let allowed = match (request.method.as_str(), parts.as_slice()) {
+                    ("POST", ["v1", "threads"]) => true,
+                    ("GET" | "POST", ["v1", "users", "ME", "drafts"]) => true,
+                    ("PUT" | "DELETE", ["v1", "users", "ME", "drafts", id]) => is_safe_segment(id),
+                    ("GET", ["v1", "users", "ME", "conversations"]) => true,
+                    ("GET", ["v1", "users", "ME", "conversations", id]) => is_safe_segment(id),
+                    ("GET" | "POST", ["v1", "users", "ME", "conversations", id, "messages"]) => {
+                        is_safe_segment(id)
+                    }
+                    (
+                        "GET" | "PUT" | "DELETE",
+                        [
+                            "v1",
+                            "users",
+                            "ME",
+                            "conversations",
+                            id,
+                            "messages",
+                            message,
+                        ],
+                    ) => is_safe_segment(id) && is_safe_segment(message),
+                    (
+                        "PUT" | "DELETE",
+                        [
+                            "v1",
+                            "users",
+                            "ME",
+                            "conversations",
+                            id,
+                            "messages",
+                            message,
+                            "properties",
+                        ],
+                    ) => {
+                        is_safe_segment(id)
+                            && is_safe_segment(message)
+                            && exact_query(&request.query, "name", "emotions")
+                    }
+                    ("PUT", ["v1", "users", "ME", "conversations", id, "properties"]) => {
+                        is_safe_segment(id)
+                            && exact_query(&request.query, "name", "consumptionhorizon")
+                    }
+                    (
+                        "PUT",
+                        [
+                            "v1",
+                            "users",
+                            "ME",
+                            "conversations",
+                            id,
+                            "rcmetadata",
+                            root_id,
+                        ],
+                    ) => is_safe_segment(id) && is_safe_segment(root_id),
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(unsafe_endpoint());
+                }
+                (
+                    region(regions, "chatServiceAfd")?,
+                    |path| root_matches(path, "/api/chatsvc/", false),
+                    false,
+                )
             }
-            ("GET", region(regions, "chatServiceAfd")?, |path| {
-                root_matches(path, "/api/chatsvc/", false)
-            })
-        }
-        "csa" => {
-            let allowed = matches!(
-                parts.as_slice(),
-                ["api", "v3", "teams", "users", "me"]
-                    | ["api", "v1", "teams", "users", "me", "conversationFolders"]
-            );
-            if !allowed {
-                return Err(unsafe_endpoint());
+            "csa" => {
+                let allowed = request.method == "GET"
+                    && matches!(
+                        parts.as_slice(),
+                        ["api", "v3", "teams", "users", "me"]
+                            | ["api", "v1", "teams", "users", "me", "conversationFolders"]
+                    );
+                if !allowed {
+                    return Err(unsafe_endpoint());
+                }
+                (
+                    region(regions, "chatSvcAggAfd")?,
+                    |path| root_matches(path, "/api/csa/", false),
+                    false,
+                )
             }
-            ("GET", region(regions, "chatSvcAggAfd")?, |path| {
-                root_matches(path, "/api/csa/", false)
-            })
-        }
-        "profile" => {
-            if request.path != "/beta/users/fetchShortProfile" {
-                return Err(unsafe_endpoint());
+            "profile" => {
+                if request.method != "POST" || request.path != "/beta/users/fetchShortProfile" {
+                    return Err(unsafe_endpoint());
+                }
+                (
+                    region(regions, "middleTier")?,
+                    |path| {
+                        root_matches(path, "/api/mt/part/", true)
+                            || root_matches(path, "/api/mt/", true)
+                    },
+                    false,
+                )
             }
-            ("POST", region(regions, "middleTier")?, |path| {
-                root_matches(path, "/api/mt/part/", true) || root_matches(path, "/api/mt/", true)
-            })
-        }
-        _ => return Err(unsafe_endpoint()),
-    };
-    if request.method != method {
-        return Err(unsafe_endpoint());
-    }
+            "graph" => {
+                if request.method != "GET" || !is_graph_path(&request.path, &parts) {
+                    return Err(unsafe_endpoint());
+                }
+                (endpoints.graph.clone(), |_| true, true)
+            }
+            "presence" => {
+                if request.method != "GET" || request.path != "/v1/me/presence" {
+                    return Err(unsafe_endpoint());
+                }
+                (endpoints.presence.clone(), |_| true, true)
+            }
+            _ => return Err(unsafe_endpoint()),
+        };
     let root_url = Url::parse(&base).map_err(|_| unsafe_endpoint())?;
     let origin = root_url.origin().ascii_serialization();
-    let trusted = if request.service == "substrate" {
-        base == endpoints.substrate
+    let trusted = if fixed_origin {
+        true
     } else {
         endpoints.trusted_origins.contains(&origin)
             && root_url.username().is_empty()
@@ -698,11 +1096,14 @@ fn status_failure(status: StatusCode) -> Failure {
     let code = match status.as_u16() {
         401 => "AUTH_EXPIRED",
         403 => "ACCESS_DENIED",
+        404 => "NOT_FOUND",
         429 => "RATE_LIMITED",
         _ => "API_ERROR",
     };
     let hint = if status == StatusCode::UNAUTHORIZED {
         "The Teams session must be renewed."
+    } else if status == StatusCode::NOT_FOUND {
+        "The requested resource was not found."
     } else {
         "Retry later or check access in Teams."
     };
@@ -713,7 +1114,7 @@ fn status_failure(status: StatusCode) -> Failure {
 }
 
 fn unsafe_endpoint() -> Failure {
-    failure("UNSAFE_ENDPOINT", "Unsupported Teams read endpoint.")
+    failure("UNSAFE_ENDPOINT", "Unsupported Teams endpoint.")
 }
 
 fn failure(code: &str, message: &str) -> Failure {
@@ -844,6 +1245,8 @@ mod tests {
         let endpoints = Endpoints {
             authz: format!("{origin}/v1.0/authz"),
             substrate: origin.to_owned(),
+            graph: origin.to_owned(),
+            presence: origin.to_owned(),
             trusted_origins: vec![origin.to_owned()],
         };
         Lease::with(mint, endpoints, false).unwrap()
@@ -899,7 +1302,7 @@ mod tests {
         let status = lease.evaluate(json!({"action":"status"})).await.unwrap();
         assert_eq!(
             status["capabilities"],
-            json!({"search":true,"chat":true,"channels":true})
+            json!({"search":true,"chat":true,"channels":true,"files":false,"presence":false})
         );
         assert_eq!(mints.load(Ordering::SeqCst), 1);
         let log = log.lock().unwrap();
@@ -1228,5 +1631,227 @@ mod tests {
             expires_at: 1,
         };
         assert!(!format!("{secret:?}").contains("bearer-value"));
+    }
+
+    #[tokio::test]
+    async fn writes_drafts_graph_presence_and_404_not_found_work_over_lease() {
+        let origin_slot = Arc::new(StdMutex::new(String::new()));
+        let slot = origin_slot.clone();
+        let handler: Handler = Arc::new(move |method, target, head| {
+            let origin = slot.lock().unwrap().clone();
+            if target == "/v1.0/authz" {
+                let body = json!({
+                    "tokens":{"skypeToken":"skype-secret","expiresIn":3600},
+                    "regionGtms":{"chatServiceAfd":format!("{origin}/api/chatsvc/amer")}
+                });
+                return (200, String::new(), body.to_string());
+            }
+            if target.ends_with("/messages") && method == "POST" {
+                return (
+                    201,
+                    "location: https://amer.ng.msg.teams.microsoft.com/v1/users/ME/conversations/48:notes/messages/1700000000123\r\n".into(),
+                    json!({"OriginalArrivalTime":1700000000123u64}).to_string(),
+                );
+            }
+            if method == "PUT" {
+                return (200, String::new(), "null".into());
+            }
+            if method == "DELETE" {
+                return (200, String::new(), "OK".into());
+            }
+            if target.ends_with("/drafts") && method == "GET" {
+                return (404, String::new(), String::new());
+            }
+            if target.starts_with("/v1.0/shares/") {
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("prefer: redeemsharinglink")
+                );
+                assert!(head.contains("Bearer graph-secret"));
+                assert!(!head.contains("skypetoken="));
+                return (200, String::new(), json!({"name":"spec.pdf"}).to_string());
+            }
+            if target == "/v1/me/presence" {
+                assert!(head.contains("Bearer presence-secret"));
+                assert!(!head.contains("skypetoken="));
+                return (
+                    200,
+                    String::new(),
+                    json!({"availability":"Available"}).to_string(),
+                );
+            }
+            (200, String::new(), json!({}).to_string())
+        });
+        let (origin, _) = server(handler).await;
+        *origin_slot.lock().unwrap() = origin.clone();
+        let expires = now() + 3600;
+        let full_grant = json!({"ok":true,"profile":{"id":"user-one","tenantId":"tenant-one"},"lease":{
+            "spaces":{"token":"spaces-secret","expiresAt":expires},
+            "search":{"token":"search-secret","expiresAt":expires},
+            "csa":{"token":"csa-secret","expiresAt":expires},
+            "graph":{"token":"graph-secret","expiresAt":expires},
+            "presence":{"token":"presence-secret","expiresAt":expires}
+        }});
+        let endpoints = Endpoints {
+            authz: format!("{origin}/v1.0/authz"),
+            substrate: origin.clone(),
+            graph: origin.clone(),
+            presence: origin.clone(),
+            trusted_origins: vec![origin.clone()],
+        };
+        let mints = Arc::new(AtomicUsize::new(0));
+        let grants = Arc::new(StdMutex::new(vec![full_grant]));
+        let mint: Mint = Arc::new(move || {
+            let (grants, mints) = (grants.clone(), mints.clone());
+            Box::pin(async move {
+                mints.fetch_add(1, Ordering::SeqCst);
+                Ok(grants.lock().unwrap()[0].clone())
+            })
+        });
+        let lease = Lease::with(mint, endpoints, false).unwrap();
+
+        let status = lease.evaluate(json!({"action":"status"})).await.unwrap();
+        assert_eq!(
+            status["capabilities"],
+            json!({"search":true,"chat":true,"channels":true,"files":true,"presence":true})
+        );
+
+        let sent = lease
+            .evaluate(json!({"action":"request","request":{
+                "service":"chat","path":"/v1/users/ME/conversations/48%3Anotes/messages",
+                "method":"POST","query":[],"body":{"content":"hello"}
+            }}))
+            .await
+            .unwrap();
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert!(
+            sent["data"]["_location"]
+                .as_str()
+                .unwrap()
+                .ends_with("/1700000000123")
+        );
+
+        let edited = lease
+            .evaluate(json!({"action":"request","request":{
+                "service":"chat","path":"/v1/users/ME/conversations/48%3Anotes/messages/1700000000123",
+                "method":"PUT","query":[],"body":{"content":"edited"}
+            }}))
+            .await
+            .unwrap();
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(edited["data"], json!({}));
+
+        let drafts_404 = lease
+            .evaluate(json!({"action":"request","request":{
+                "service":"chat","path":"/v1/users/ME/drafts",
+                "method":"GET","query":[],"body":null
+            }}))
+            .await
+            .unwrap();
+        assert_eq!(drafts_404["error"]["code"], "NOT_FOUND");
+
+        let graph = lease
+            .evaluate(json!({"action":"request","request":{
+                "service":"graph","path":"/v1.0/shares/u!aHR0cHM6Ly9leGFtcGxl/driveItem",
+                "method":"GET","query":[],"body":null
+            }}))
+            .await
+            .unwrap();
+        assert_eq!(graph["ok"], true, "{graph}");
+        assert_eq!(graph["data"]["name"], "spec.pdf");
+
+        let presence = lease
+            .evaluate(json!({"action":"request","request":{
+                "service":"presence","path":"/v1/me/presence",
+                "method":"GET","query":[],"body":null
+            }}))
+            .await
+            .unwrap();
+        assert_eq!(presence["ok"], true, "{presence}");
+        assert_eq!(presence["data"]["availability"], "Available");
+    }
+
+    #[tokio::test]
+    async fn missing_graph_or_presence_returns_feature_unavailable_and_downloads_enforce_rules() {
+        let origin_slot = Arc::new(StdMutex::new(String::new()));
+        let slot = origin_slot.clone();
+        let handler: Handler = Arc::new(move |_method, target, head| {
+            let origin = slot.lock().unwrap().clone();
+            if target == "/v1.0/authz" {
+                let body = json!({
+                    "tokens":{"skypeToken":"skype-dl","expiresIn":3600},
+                    "regionGtms":{"chatServiceAfd":format!("{origin}/api/chatsvc/amer")}
+                });
+                return (200, String::new(), body.to_string());
+            }
+            if target == "/v1/objects/0-eus-d1-abc/views/imgo" {
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("authorization: skype_token skype-dl")
+                );
+                return (200, "content-type: image/png\r\n".into(), "PNGDATA".into());
+            }
+            if target == "/personal/u/file.txt" {
+                assert!(!head.to_ascii_lowercase().contains("authorization:"));
+                return (200, "content-type: text/plain\r\n".into(), "hello".into());
+            }
+            if target == "/personal/u/redirect" {
+                return (
+                    302,
+                    "location: https://attacker.test/\r\n".into(),
+                    String::new(),
+                );
+            }
+            (404, String::new(), String::new())
+        });
+        let (origin, _) = server(handler).await;
+        *origin_slot.lock().unwrap() = origin.clone();
+        let lease = lease_with(&origin, vec![grant(3600)], Arc::new(AtomicUsize::new(0)));
+
+        let no_graph = lease
+            .evaluate(json!({"action":"request","request":{
+                "service":"graph","path":"/v1.0/shares/u!aHR0cHM6Ly9leGFtcGxl/driveItem",
+                "method":"GET","query":[],"body":null
+            }}))
+            .await
+            .unwrap();
+        assert_eq!(no_graph["error"]["code"], "FEATURE_UNAVAILABLE");
+
+        let ams = lease
+            .download(
+                DownloadKind::Ams,
+                &format!("{origin}/v1/objects/0-eus-d1-abc/views/imgo"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ams.bytes, b"PNGDATA");
+        assert_eq!(ams.content_type.as_deref(), Some("image/png"));
+
+        let sp = lease
+            .download(
+                DownloadKind::SharePoint,
+                &format!("{origin}/personal/u/file.txt"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sp.bytes, b"hello");
+
+        let redir = lease
+            .download(
+                DownloadKind::SharePoint,
+                &format!("{origin}/personal/u/redirect"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(redir.code, "API_ERROR");
+
+        let foreign = lease
+            .download(
+                DownloadKind::Ams,
+                "https://us-api.asm.skype.com.evil.test/v1/objects/a/views/imgo",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(foreign.code, "UNSAFE_ENDPOINT");
     }
 }

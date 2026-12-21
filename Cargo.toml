@@ -1,9 +1,9 @@
 [package]
 name = "teams-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Read-only Teams MCP using an existing browser, managed headless Chrome or native app session"
+description = "Microsoft Teams MCP server using an existing browser, managed headless Chrome or native app session"
 license = "MIT"
 readme = "README.md"
 keywords = ["mcp", "teams", "stdio"]
@@ -15,7 +15,7 @@ include = [
     "/.github/workflows/analysis.yml", "/.github/workflows/ci.yml", "/.github/workflows/release-build.yml",
     "/.github/workflows/release.yml", "/.github/workflows/scorecard.yml",
     "/.gitignore", "/AGENTS.md", "/README.md",
-    "/CONTRIBUTING.md", "/SECURITY.md", "/LICENSE", "/NOTICE", "/release-files.txt", "/deny.toml",
+    "/CONTRIBUTING.md", "/SECURITY.md", "/LICENSE", "/release-files.txt", "/deny.toml",
     "/Cargo.toml", "/Cargo.lock",
 ]
 

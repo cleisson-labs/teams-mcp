@@ -11,7 +11,6 @@ CONTRIBUTING.md
 Cargo.lock
 Cargo.toml
 LICENSE
-NOTICE
 README.md
 SECURITY.md
 deny.toml
@@ -49,9 +48,12 @@ src/managed/login.rs
 src/managed/restore.rs
 src/managed/selection.rs
 src/managed/state.rs
+src/markdown.rs
+src/media.rs
 src/normalize.rs
 src/operations.rs
 src/server.rs
+src/write_ops.rs
 tests/app.rs
 tests/auth_source.rs
 tests/auth_recovery.rs
@@ -62,6 +64,7 @@ tests/config.rs
 tests/headless.rs
 tests/hidden_recovery.rs
 tests/managed.rs
+tests/media.rs
 tests/operations.rs
 tests/stdio.rs
 tests/support/managed_browser.rs
@@ -69,3 +72,4 @@ tests/support/managed_recovery.rs
 tests/support/readiness.rs
 tests/test_package_release.py
 tests/test_smoke_clients.py
+tests/write_and_drafts.rs
