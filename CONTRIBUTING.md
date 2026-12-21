@@ -1,7 +1,7 @@
 # Contributing
 
 Bug reports, small fixes, documentation improvements and synthetic test cases are
-welcome. Keep changes focused on the read-only Teams MCP contract.
+welcome. Keep changes focused on the allowlisted Teams MCP contract.
 
 ## Development
 
@@ -38,10 +38,10 @@ tests. Describe the problem, resulting behavior, verification and known limits
 in the pull request.
 
 Preserve lazy MCP initialization, exact origin and endpoint checks, account and
-tenant selection, bounded responses, cancellation, and sanitized errors. Keep
-stdout reserved for MCP or explicitly requested CLI output. Do not add token
-export, arbitrary JavaScript execution, send/mark-read operations, automatic
-visible login windows or authentication-policy bypasses.
+tenant selection, bounded responses, accurate tool annotations, cancellation, and
+sanitized errors. Keep stdout reserved for MCP or explicitly requested CLI output.
+Do not add token export, arbitrary URL fetching, arbitrary JavaScript execution,
+automatic visible login windows, or authentication-policy bypasses.
 
 Use synthetic accounts, tokens and service responses in tests. Never attach real
 Teams messages, profiles, cookies, access/refresh tokens, private keys, raw HAR
@@ -110,4 +110,4 @@ For each release:
 
 By contributing, you agree that your contributions are distributed under this
 project's [MIT License](LICENSE). Include attribution and license notices when
-introducing third-party material; preserve the existing [NOTICE](NOTICE).
+introducing third-party material.

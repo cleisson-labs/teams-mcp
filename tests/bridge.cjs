@@ -12,7 +12,24 @@ const jwt = claims => `${b64('{}')}.${b64(JSON.stringify(claims))}.synthetic`;
 const claims = {oid:'user-one',tid:'tenant-one',upn:'tester@example.test',name:'Test User',exp:4102444800,aud:'https://substrate.office.com'};
 const token = {credentialType:'AccessToken',secret:jwt(claims),target:'https://substrate.office.com/SubstrateSearch-Internal.ReadWrite',clientId:client};
 function environment(entries, cookie='', fetch=async()=>{throw Error('unexpected network')},origin='https://teams.microsoft.com') {
-  const context = {localStorage:entries,sessionStorage:{},document:{cookie},location:{origin},crypto:webcrypto,TextEncoder,TextDecoder,Uint8Array,URL,URLSearchParams,AbortSignal,atob,fetch,setTimeout,Intl};
+  const context = {
+    localStorage: entries,
+    sessionStorage: {},
+    document: {cookie},
+    location: {origin},
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    URL,
+    URLSearchParams,
+    AbortSignal,
+    atob,
+    btoa,
+    fetch,
+    setTimeout,
+    Intl
+  };
   return bridge.runInNewContext(context);
 }
 function encryptedFixture() {
@@ -328,3 +345,315 @@ test(
       });
       assert.equal(horizon.error.code, 'UNSAFE_ENDPOINT');
     });
+
+test('graph and presence tokens are surfaced optionally in status and lease', async () => {
+  const graph = {
+    ...token,
+    secret: jwt({...claims, aud: 'https://graph.microsoft.com'}),
+    target: 'https://graph.microsoft.com/Files.Read.All'
+  };
+  const presence = {
+    ...token,
+    secret: jwt({...claims, aud: 'https://presence.teams.microsoft.com/'}),
+    target: 'https://presence.teams.microsoft.com/.default'
+  };
+  const withOptional = chatStorage({
+    'graph-accesstoken': JSON.stringify(graph),
+    'presence-accesstoken': JSON.stringify(presence)
+  });
+  const status = await environment(withOptional)({action: 'status'});
+  assert.equal(status.ok, true);
+  assert.equal(status.capabilities.files, true);
+  assert.equal(status.capabilities.presence, true);
+  const leased = await environment(withOptional)({action: 'lease'});
+  assert.equal(leased.lease.graph.token, graph.secret);
+  assert.equal(leased.lease.presence.token, presence.secret);
+
+  const withoutOptional = environment(chatStorage());
+  const minimalStatus = await withoutOptional({action: 'status'});
+  assert.equal(minimalStatus.capabilities.files, false);
+  assert.equal(minimalStatus.capabilities.presence, false);
+  const noGraph = await withoutOptional({
+    action: 'request',
+    request: {
+      service: 'graph',
+      path: '/v1.0/shares/u!aHR0cHM6Ly9leGFtcGxl/driveItem',
+      method: 'GET',
+      query: [],
+      body: null
+    }
+  });
+  assert.equal(noGraph.error.code, 'FEATURE_UNAVAILABLE');
+  const noPresence = await withoutOptional({
+    action: 'request',
+    request: {service: 'presence', path: '/v1/me/presence', method: 'GET', query: [], body: null}
+  });
+  assert.equal(noPresence.error.code, 'FEATURE_UNAVAILABLE');
+});
+
+test(
+    'allowlisted writes, drafts, AllFiles, graph and presence handle empty 200, Location and 404',
+    async () => {
+      const graph = {
+        ...token,
+        secret: jwt({...claims, aud: 'https://graph.microsoft.com'}),
+        target: 'https://graph.microsoft.com/Files.Read.All'
+      };
+      const presence = {
+        ...token,
+        secret: jwt({...claims, aud: 'https://presence.teams.microsoft.com/'}),
+        target: 'https://presence.teams.microsoft.com/.default'
+      };
+      const run = environment(
+          chatStorage({
+            ...region(),
+            'graph-accesstoken': JSON.stringify(graph),
+            'presence-accesstoken': JSON.stringify(presence)
+          }),
+          '', async (url, options) => {
+            const parsed = new URL(url);
+            if (parsed.hostname === 'authsvc.teams.microsoft.com') {
+              return json({tokens: {skypeToken: 'skype-ok', expiresIn: 3600}});
+            }
+            if (parsed.pathname.endsWith('/messages') && options.method === 'POST') {
+              return new Response(JSON.stringify({OriginalArrivalTime: 1700000000000}), {
+                status: 201,
+                headers: {
+                  'Content-Type': 'application/json',
+                  Location:
+                      'https://amer.ng.msg.teams.microsoft.com/v1/users/ME/conversations/48:notes/messages/1700000000000'
+                }
+              });
+            }
+            if (parsed.pathname.endsWith('/drafts') && options.method === 'GET') {
+              return new Response('', {status: 404});
+            }
+            if (parsed.pathname.endsWith('/drafts') && options.method === 'POST') {
+              return new Response(JSON.stringify({OriginalArrivalTime: 1700000001000}), {
+                status: 201,
+                headers: {
+                  Location:
+                      'https://amer.ng.msg.teams.microsoft.com/v1/users/ME/drafts/1700000001000'
+                }
+              });
+            }
+            if (options.method === 'PUT') {
+              return new Response('null', {status: 200});
+            }
+            if (options.method === 'DELETE') {
+              return new Response('OK', {status: 200});
+            }
+            if (parsed.hostname === 'graph.microsoft.com') {
+              assert.equal(options.headers.Prefer, 'redeemSharingLink');
+              assert.equal(options.headers.Authentication, undefined);
+              return json({name: 'report.pdf', size: 100});
+            }
+            if (parsed.hostname === 'presence.teams.microsoft.com') {
+              assert.equal(options.headers.Authentication, undefined);
+              return json({availability: 'Available'});
+            }
+            if (parsed.pathname.startsWith('/AllFiles/')) {
+              assert.equal(options.body, undefined);
+              return json({value: []});
+            }
+            return json({ok: true});
+          });
+
+      const sent = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/conversations/48%3Anotes/messages',
+          method: 'POST',
+          query: [],
+          body: {content: 'hi'}
+        }
+      });
+      assert.equal(sent.ok, true);
+      assert.ok(sent.data._location.endsWith('/1700000000000'));
+
+      const edited = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/conversations/48%3Anotes/messages/123',
+          method: 'PUT',
+          query: [],
+          body: {content: 'updated'}
+        }
+      });
+      assert.equal(edited.ok, true);
+      assert.deepEqual({...edited.data}, {});
+
+      const deleted = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/conversations/48%3Anotes/messages/123',
+          method: 'DELETE',
+          query: [['behavior', 'softDelete']],
+          body: null
+        }
+      });
+      assert.equal(deleted.ok, true);
+
+      const reacted = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/conversations/48%3Anotes/messages/123/properties',
+          method: 'PUT',
+          query: [['name', 'emotions']],
+          body: {emotions: {key: 'like', value: 1}}
+        }
+      });
+      assert.equal(reacted.ok, true);
+
+      const badProp = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/conversations/48%3Anotes/messages/123/properties',
+          method: 'PUT',
+          query: [['name', 'other']],
+          body: {}
+        }
+      });
+      assert.equal(badProp.error.code, 'UNSAFE_ENDPOINT');
+
+      const marked = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/conversations/48%3Anotes/properties',
+          method: 'PUT',
+          query: [['name', 'consumptionhorizon']],
+          body: {consumptionhorizon: '1;1;1'}
+        }
+      });
+      assert.equal(marked.ok, true);
+
+      const saved = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/conversations/48%3Anotes/rcmetadata/123',
+          method: 'PUT',
+          query: [],
+          body: {s: 1, mid: 123}
+        }
+      });
+      assert.equal(saved.ok, true);
+
+      const missingDrafts = await run({
+        action: 'request',
+        request:
+            {service: 'chat', path: '/v1/users/ME/drafts', method: 'GET', query: [], body: null}
+      });
+      assert.equal(missingDrafts.error.code, 'NOT_FOUND');
+
+      const createdDraft = await run({
+        action: 'request',
+        request: {
+          service: 'chat',
+          path: '/v1/users/ME/drafts',
+          method: 'POST',
+          query: [],
+          body: {draftType: 'RegularDraft'}
+        }
+      });
+      assert.equal(createdDraft.ok, true);
+      assert.ok(createdDraft.data._location.endsWith('/1700000001000'));
+
+      const graphItem = await run({
+        action: 'request',
+        request: {
+          service: 'graph',
+          path: '/v1.0/shares/u!aHR0cHM6Ly9leGFtcGxl/driveItem',
+          method: 'GET',
+          query: [],
+          body: null
+        }
+      });
+      assert.equal(graphItem.ok, true);
+      assert.equal(graphItem.data.name, 'report.pdf');
+
+      const presenceRes = await run({
+        action: 'request',
+        request:
+            {service: 'presence', path: '/v1/me/presence', method: 'GET', query: [], body: null}
+      });
+      assert.equal(presenceRes.ok, true);
+      assert.equal(presenceRes.data.availability, 'Available');
+
+      const allFiles = await run({
+        action: 'request',
+        request: {
+          service: 'substrate',
+          path:
+              '/AllFiles/api/users(\'OID:11111111-1111-1111-1111-111111111111@22222222-2222-2222-2222-222222222222\')/AllShared',
+          method: 'GET',
+          query: [['PageSize', '20']],
+          body: null
+        }
+      });
+      assert.equal(allFiles.ok, true);
+    });
+
+test('download action validates AMS and SharePoint hosts, headers and 8 MiB cap', async () => {
+  const payload = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const run = environment(chatStorage(region()), '', async (url, options) => {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'authsvc.teams.microsoft.com') {
+      return json({tokens: {skypeToken: 'skype-dl', expiresIn: 3600}});
+    }
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    if (parsed.hostname.endsWith('.asm.skype.com')) {
+      assert.equal(options.headers.Authorization, 'skype_token skype-dl');
+      return new Response(payload, {status: 200, headers: {'Content-Type': 'image/png'}});
+    }
+    if (parsed.hostname.endsWith('.sharepoint.com')) {
+      assert.equal(options.headers.Authorization, undefined);
+      if (parsed.pathname.includes('huge')) {
+        return new Response(new Uint8Array(8 * 1024 * 1024 + 1), {status: 200});
+      }
+      return new Response(payload, {status: 200, headers: {'Content-Type': 'application/pdf'}});
+    }
+    throw Error('unexpected host');
+  });
+
+  const ams = await run({
+    action: 'download',
+    download: {kind: 'ams', url: 'https://us-api.asm.skype.com/v1/objects/0-eus-d1-abc/views/imgo'}
+  });
+  assert.equal(ams.ok, true);
+  assert.equal(ams.data.contentType, 'image/png');
+  assert.equal(ams.data.size, payload.length);
+  assert.deepEqual(Buffer.from(ams.data.base64, 'base64'), Buffer.from(payload));
+
+  const sp = await run({
+    action: 'download',
+    download: {
+      kind: 'sharepoint',
+      url: 'https://contoso-my.sharepoint.com/personal/u/_layouts/15/download.aspx?UniqueId=1'
+    }
+  });
+  assert.equal(sp.ok, true);
+  assert.equal(sp.data.contentType, 'application/pdf');
+
+  const huge = await run({
+    action: 'download',
+    download: {kind: 'sharepoint', url: 'https://contoso-my.sharepoint.com/personal/u/huge.bin'}
+  });
+  assert.equal(huge.error.code, 'RESPONSE_TOO_LARGE');
+
+  for (const download
+           of [{kind: 'ams', url: 'https://us-api.asm.skype.com.evil.test/v1/objects/a/views/imgo'},
+               {kind: 'ams', url: 'http://us-api.asm.skype.com/v1/objects/a/views/imgo'},
+               {kind: 'ams', url: 'https://us-api.asm.skype.com/v1/objects/a/other'},
+               {kind: 'sharepoint', url: 'https://evil.sharepoint.com.attacker.test/file.pdf'}]) {
+    const bad = await run({action: 'download', download});
+    assert.equal(bad.error.code, 'UNSAFE_ENDPOINT');
+  }
+});

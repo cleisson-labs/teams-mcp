@@ -71,22 +71,35 @@
             }
             const key = exported && await importKey(exported, 'AES-CBC', 'decrypt');
             const entries = [];
-            for (const name of view.keys.filter(k => /\.Token\.HTTPS:\/\/(?:API\.SPACES\.SKYPE\.COM|CHATSVCAGG\.TEAMS\.MICROSOFT\.COM|SUBSTRATE\.OFFICE\.COM|OUTLOOK\.OFFICE\.COM)/.test(k))) {
-                try {
-                    const raw = view.read(name);
-                    const item = parse(raw)?.item;
-                    let secret = item?.token;
-                    if (!secret && key && item?.encryptedToken && item.iv) {
-                        const id = `teams\u0000${exported}\u0000${name}\u0000${raw}`;
-                        secret = decryptCache.has(id) ? decryptCache.get(id)
-                            : remember(decryptCache, id, new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-CBC', iv:decode(item.iv)}, key, decode(item.encryptedToken))));
-                    }
-                    if (!secret) continue;
-                    const claims = payload(secret);
-                    const entry = {credentialType:'AccessToken', tokenType:'Bearer', secret, expiresOn:claims.exp,
-                        target:`${name.split('.Token.')[1].toLowerCase()}/${claims.scp || ''}`};
-                    if (valid(entry)) entries.push(entry);
-                } catch { /* Stale encrypted entries stay owned by Teams; never alter its cache. */ }
+            const tokenPattern =
+                /\.Token\.HTTPS:\/\/(?:API\.SPACES\.SKYPE\.COM|CHATSVCAGG\.TEAMS\.MICROSOFT\.COM|SUBSTRATE\.OFFICE\.COM|OUTLOOK\.OFFICE\.COM|GRAPH\.MICROSOFT\.COM|PRESENCE\.TEAMS\.MICROSOFT\.COM)/;
+            for (const name of view.keys.filter(k => tokenPattern.test(k))) {
+              try {
+                const raw = view.read(name);
+                const item = parse(raw)?.item;
+                let secret = item?.token;
+                if (!secret && key && item?.encryptedToken && item.iv) {
+                  const id = `teams\u0000${exported}\u0000${name}\u0000${raw}`;
+                  secret = decryptCache.has(id) ?
+                      decryptCache.get(id) :
+                      remember(
+                          decryptCache, id,
+                          new TextDecoder().decode(await crypto.subtle.decrypt(
+                              {name: 'AES-CBC', iv: decode(item.iv)}, key,
+                              decode(item.encryptedToken))));
+                }
+                if (!secret) continue;
+                const claims = payload(secret);
+                const entry = {
+                  credentialType: 'AccessToken',
+                  tokenType: 'Bearer',
+                  secret,
+                  expiresOn: claims.exp,
+                  target: `${name.split('.Token.')[1].toLowerCase()}/${claims.scp || ''}`
+                };
+                if (valid(entry)) entries.push(entry);
+              } catch { /* Stale encrypted entries stay owned by Teams; never alter its cache. */
+              }
             }
             return entries;
         }
@@ -135,35 +148,105 @@
                               p.aud === 'https://substrate.office.com') ||
                   find(e => e.target?.includes('SubstrateSearch')),
               spaces: find((_entry, p) => p.aud === 'https://api.spaces.skype.com'),
-              csa: find((_entry, p) => p.aud === 'https://chatsvcagg.teams.microsoft.com')
+              csa: find((_entry, p) => p.aud === 'https://chatsvcagg.teams.microsoft.com'),
+              graph: find(
+                  (_entry, p) => p.aud === 'https://graph.microsoft.com' ||
+                      p.aud === '00000003-0000-0000-c000-000000000000'),
+              presence: find(
+                  (_entry, p) => p.aud === 'https://presence.teams.microsoft.com' ||
+                      p.aud === 'https://presence.teams.microsoft.com/')
             };
         }
 
+        const safeSegment = value => typeof value === 'string' && value.length > 0 &&
+            value !== '.' && value !== '..' && !/[/?#\\]/.test(value);
+        const exactQuery = (query, key, val) => Array.isArray(query) && query.length === 1 &&
+            query[0]?.[0] === key && query[0]?.[1] === val;
+        const allFilesPath =
+            /^\/AllFiles\/api\/users\('OID(?::|%3A)[0-9a-fA-F-]{36}(?:@|%40)[0-9a-fA-F-]{36}'\)\/AllShared$/;
+        const graphSharePath = /^\/v1\.0\/shares\/u![A-Za-z0-9_-]+\/driveItem(?:\/thumbnails)?$/;
+        const amsHost = /^[a-z0-9-]+\.(?:asm\.skype\.com|asyncgw\.teams\.microsoft\.com)$/;
+        const amsPath =
+            /^\/v1\/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/)?objects\/[A-Za-z0-9._-]+\/views\/[A-Za-z0-9_]+$/;
+        const sharepointHost =
+            /^(?:[a-z0-9-]+\.sharepoint(?:-mil)?\.(?:com|us|de|cn)|[a-z0-9-]+-mediap\.svc\.ms)$/;
+
         const shapes = {
-          substrate: {
-            method: 'POST',
-            path: /^\/(?:searchservice\/api\/v2\/query|search\/api\/v1\/suggestions)$/,
-            base: 'https://substrate.office.com'
-          },
-          chat: {
-            method: 'GET',
-            path: /^\/v1\/users\/ME\/conversations(?:\/[^/]+(?:\/messages(?:\/[^/]+)?)?)?$/,
-            key: 'chatServiceAfd',
-            root: /^\/api\/chatsvc\/[a-z]+$/
-          },
-          csa: {
-            method: 'GET',
-            path: /^\/api\/(?:v3\/teams\/users\/me|v1\/teams\/users\/me\/conversationFolders)$/,
-            key: 'chatSvcAggAfd',
-            root: /^\/api\/csa\/[a-z]+$/
-          },
-          profile: {
-            method: 'POST',
-            path: /^\/beta\/users\/fetchShortProfile$/,
-            key: 'middleTier',
-            root: /^\/api\/mt\/(?:part\/)?[a-z]+(?:-\d+)?$/
-          }
+          substrate: {base: 'https://substrate.office.com'},
+          chat: {key: 'chatServiceAfd', root: /^\/api\/chatsvc\/[a-z]+$/},
+          csa: {key: 'chatSvcAggAfd', root: /^\/api\/csa\/[a-z]+$/},
+          profile: {key: 'middleTier', root: /^\/api\/mt\/(?:part\/)?[a-z]+(?:-\d+)?$/},
+          graph: {base: 'https://graph.microsoft.com'},
+          presence: {base: 'https://presence.teams.microsoft.com'}
         };
+
+        function allowedEndpoint(request) {
+          const {service, method, path, query} = request || {};
+          if (typeof path !== 'string' || !path.startsWith('/')) return false;
+          const parts = path.slice(1).split('/');
+          if (service === 'substrate') {
+            if (method === 'POST') {
+              return path === '/searchservice/api/v2/query' ||
+                  path === '/search/api/v1/suggestions';
+            }
+            return method === 'GET' && allFilesPath.test(path);
+          }
+          if (service === 'chat') {
+            if (parts.length === 2 && parts[0] === 'v1' && parts[1] === 'threads') {
+              return method === 'POST';
+            }
+            if (parts[0] !== 'v1' || parts[1] !== 'users' || parts[2] !== 'ME') return false;
+            if (parts[3] === 'drafts') {
+              if (parts.length === 4) return method === 'GET' || method === 'POST';
+              if (parts.length === 5 && safeSegment(parts[4])) {
+                return method === 'PUT' || method === 'DELETE';
+              }
+              return false;
+            }
+            if (parts[3] !== 'conversations') return false;
+            if (parts.length === 4) return method === 'GET';
+            if (!safeSegment(parts[4])) return false;
+            if (parts.length === 5) return method === 'GET';
+            if (parts[5] === 'messages') {
+              if (parts.length === 6) return method === 'GET' || method === 'POST';
+              if (!safeSegment(parts[6])) return false;
+              if (parts.length === 7) {
+                return method === 'GET' || method === 'PUT' || method === 'DELETE';
+              }
+              if (parts.length === 8 && parts[7] === 'properties') {
+                return (method === 'PUT' || method === 'DELETE') &&
+                    exactQuery(query, 'name', 'emotions');
+              }
+              return false;
+            }
+            if (parts.length === 6 && parts[5] === 'properties') {
+              return method === 'PUT' && exactQuery(query, 'name', 'consumptionhorizon');
+            }
+            if (parts.length === 7 && parts[5] === 'rcmetadata' && safeSegment(parts[6])) {
+              return method === 'PUT';
+            }
+            return false;
+          }
+          if (service === 'csa') {
+            return method === 'GET' &&
+                (path === '/api/v3/teams/users/me' ||
+                 path === '/api/v1/teams/users/me/conversationFolders');
+          }
+          if (service === 'profile') {
+            return method === 'POST' && path === '/beta/users/fetchShortProfile';
+          }
+          if (service === 'graph') {
+            if (method !== 'GET') return false;
+            if (graphSharePath.test(path)) return true;
+            return (parts.length === 5 || (parts.length === 6 && parts[5] === 'thumbnails')) &&
+                parts[0] === 'v1.0' && parts[1] === 'drives' && safeSegment(parts[2]) &&
+                parts[3] === 'items' && safeSegment(parts[4]);
+          }
+          if (service === 'presence') {
+            return method === 'GET' && path === '/v1/me/presence';
+          }
+          return false;
+        }
 
         function trustedRoot(base, shape) {
             let root;
@@ -173,7 +256,9 @@
 
         async function endpoint(request, view, auth) {
             const shape = shapes[request?.service];
-            if (!shape || shape.method !== request.method || !shape.path.test(request.path)) fail('UNSAFE_ENDPOINT', 'Unsupported Teams read endpoint.');
+            if (!shape || !allowedEndpoint(request)) {
+              fail('UNSAFE_ENDPOINT', 'Unsupported Teams endpoint.');
+            }
             let base = shape.base;
             if (!base) {
                 const keys = view.keys.filter(k => k.includes('DISCOVER-REGION-GTM'));
@@ -228,12 +313,124 @@
                         'Teams people search is unavailable for this guest account. Use a known person ID or search in the Teams interface.');
                   }
                 }
-                const code = response.status === 401 ? 'AUTH_EXPIRED' : response.status === 403 ? 'ACCESS_DENIED' : response.status === 429 ? 'RATE_LIMITED' : 'API_ERROR';
+                const code = response.status === 401 ? 'AUTH_EXPIRED' :
+                    response.status === 403          ? 'ACCESS_DENIED' :
+                    response.status === 404          ? 'NOT_FOUND' :
+                    response.status === 429          ? 'RATE_LIMITED' :
+                                                       'API_ERROR';
                 fail(code, `Teams returned HTTP ${response.status}. ${response.status === 401 ? 'Use the open Teams page to renew the session.' : 'Retry later or check access in Teams.'}`);
             }
-            const result = parse(await responseText(response));
-            if (!result || typeof result !== 'object') fail('INVALID_RESPONSE', 'Teams returned an unsupported response.');
+            const text = await responseText(response);
+            const parsed = parse(text);
+            const isObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+            const allowAck = response.status === 204 || options.method === 'PUT' ||
+                options.method === 'DELETE' || (options.method === 'POST' && !text.trim());
+            const result = isObject ? parsed : allowAck ? {} : null;
+            if (!result) {
+              fail('INVALID_RESPONSE', 'Teams returned an unsupported response.');
+            }
+            if (options.method === 'POST') {
+              const location = response.headers?.get?.('location');
+              if (location) result._location = location;
+            }
             return result;
+        }
+
+        async function responseBytes(response, maxBytes) {
+          const reader = response.body.getReader();
+          const chunks = [];
+          let total = 0;
+          try {
+            while (true) {
+              const {value, done} = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              if (total > maxBytes) {
+                await reader.cancel();
+                fail('RESPONSE_TOO_LARGE', 'Teams file exceeds the 8 MiB size limit.');
+              }
+              chunks.push(value);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+          const combined = new Uint8Array(total);
+          let offset = 0;
+          for (const chunk of chunks) {
+            combined.set(chunk, offset);
+            offset += chunk.byteLength;
+          }
+          return combined;
+        }
+
+        function bytesToBase64(bytes) {
+          let binary = '';
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          }
+          return btoa(binary);
+        }
+
+        async function download(spec, auth) {
+          if (!spec || typeof spec.url !== 'string' ||
+              (spec.kind !== 'ams' && spec.kind !== 'sharepoint')) {
+            fail('UNSAFE_ENDPOINT', 'Unsupported Teams download request.');
+          }
+          let parsed;
+          try {
+            parsed = new URL(spec.url);
+          } catch {
+            fail('UNSAFE_ENDPOINT', 'Invalid download URL.');
+          }
+          if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port ||
+              parsed.hash) {
+            fail('UNSAFE_ENDPOINT', 'Download URL must be a plain HTTPS Teams or SharePoint URL.');
+          }
+          const isAms = spec.kind === 'ams';
+          if (isAms) {
+            if (!amsHost.test(parsed.hostname) || !amsPath.test(parsed.pathname)) {
+              fail('UNSAFE_ENDPOINT', 'Unsupported Teams image URL.');
+            }
+          } else if (!sharepointHost.test(parsed.hostname)) {
+            fail('UNSAFE_ENDPOINT', 'Unsupported SharePoint download URL.');
+          }
+          const send = async (retryAuth) => {
+            const headers = {};
+            let used = null;
+            if (isAms) {
+              used = await exchange(auth);
+              headers.Authorization = `skype_token ${used.token}`;
+            }
+            let response;
+            try {
+              response = await fetch(parsed.href, {
+                method: 'GET',
+                headers,
+                credentials: 'omit',
+                redirect: 'error',
+                signal: AbortSignal.timeout(30000)
+              });
+            } catch {
+              fail('NETWORK_ERROR', 'Teams file download failed or timed out.');
+            }
+            if (!response.ok) {
+              if (response.status === 401 && isAms && retryAuth && used) {
+                const key = `${auth.profile.id}:${auth.profile.tenantId}`;
+                if (skypeCache.get(key) === used) skypeCache.delete(key);
+                return send(false);
+              }
+              const code = response.status === 401 ? 'AUTH_EXPIRED' :
+                  response.status === 403          ? 'ACCESS_DENIED' :
+                  response.status === 404          ? 'NOT_FOUND' :
+                  response.status === 429          ? 'RATE_LIMITED' :
+                                                     'API_ERROR';
+              fail(code, `Teams file download returned HTTP ${response.status}.`);
+            }
+            const bytes = await responseBytes(response, 8 * 1024 * 1024);
+            const contentType = response.headers?.get?.('content-type') || null;
+            return {contentType, base64: bytesToBase64(bytes), size: bytes.byteLength};
+          };
+          return send(true);
         }
 
         async function responseText(response, maxBytes = 2 * 1024 * 1024) {
@@ -283,18 +480,56 @@
 
         async function perform(request, view, auth) {
             const url = await endpoint(request, view, auth);
-            const bearer = request.service === 'substrate' ? auth.search : request.service === 'csa' ? auth.csa : auth.spaces;
-            if (!bearer) fail('AUTH_REQUIRED', 'The open Teams session is missing an access token for this operation. Use Teams and retry.');
+            const bearer = request.service === 'substrate' ? auth.search :
+                request.service === 'csa'                  ? auth.csa :
+                request.service === 'graph'                ? auth.graph :
+                request.service === 'presence'             ? auth.presence :
+                                                             auth.spaces;
+            if (!bearer) {
+              if (request.service === 'graph') {
+                fail(
+                    'FEATURE_UNAVAILABLE',
+                    'Microsoft Graph file access is unavailable in the current Teams session.');
+              }
+              if (request.service === 'presence') {
+                fail(
+                    'FEATURE_UNAVAILABLE',
+                    'Teams presence access is unavailable in the current Teams session.');
+              }
+              fail(
+                  'AUTH_REQUIRED',
+                  'The open Teams session is missing an access token for this operation. Use Teams and retry.');
+            }
+            const needsSkype = request.service === 'chat' || request.service === 'csa' ||
+                request.service === 'profile';
             let body = request.body;
-            if (request.service === 'substrate') {
-                body = {...body, cvid:crypto.randomUUID(), logicalId:crypto.randomUUID()};
-                if (request.path === '/searchservice/api/v2/query') body.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            if (request.service === 'substrate' && request.method === 'POST') {
+              body = {...body, cvid: crypto.randomUUID(), logicalId: crypto.randomUUID()};
+              if (request.path === '/searchservice/api/v2/query')
+                body.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            }
+            if (request.service === 'chat' &&
+                (request.method === 'POST' || request.method === 'PUT') &&
+                request.path.startsWith('/v1/users/ME/drafts') && body?.message &&
+                !body.message.conversationLink && typeof body.innerThreadId === 'string') {
+              const chatRoot = url.slice(0, url.indexOf('/v1/users/ME/drafts'));
+              body = {
+                ...body,
+                message: {
+                  ...body.message,
+                  conversationLink: `${chatRoot}/v1/users/ME/conversations/${
+                      encodeURIComponent(body.innerThreadId)}`
+                }
+              };
             }
             const send = async (retryAuth) => {
               const headers = {Authorization: `Bearer ${bearer}`, Accept: 'application/json'};
+              if (request.service === 'graph' && request.path.startsWith('/v1.0/shares/')) {
+                headers.Prefer = 'redeemSharingLink';
+              }
               if (body != null) headers['Content-Type'] = 'application/json';
               let used = null;
-              if (request.service !== 'substrate') {
+              if (needsSkype) {
                 used = await exchange(auth);
                 headers.Authentication = `skypetoken=${used.token}`;
               }
@@ -340,15 +575,38 @@
             const auth = selectAccount(tokens, view);
             selectedProfile = auth.profile;
             if (input.action === 'status' || input.action === 'profile') {
-                return {ok:true, profile:auth.profile, capabilities:{search:!!auth.search, chat:!!auth.spaces, channels:!!auth.csa && !!auth.spaces}};
+              return {
+                ok: true,
+                profile: auth.profile,
+                capabilities: {
+                  search: !!auth.search,
+                  chat: !!auth.spaces,
+                  channels: !!auth.csa && !!auth.spaces,
+                  files: !!auth.graph,
+                  presence: !!auth.presence
+                }
+              };
             }
             if (input.action === 'lease') {
                 // Lease transport only: the selected account's short-lived access tokens and
                 // their expiry. Refresh tokens and cookies never leave the page.
                 const grant = token => token ? {token, expiresAt:Number(payload(token).exp) || 0} : null;
-                return {ok:true, profile:auth.profile, lease:{spaces:grant(auth.spaces), search:grant(auth.search), csa:grant(auth.csa)}};
+                return {
+                  ok: true,
+                  profile: auth.profile,
+                  lease: {
+                    spaces: grant(auth.spaces),
+                    search: grant(auth.search),
+                    csa: grant(auth.csa),
+                    graph: grant(auth.graph),
+                    presence: grant(auth.presence)
+                  }
+                };
             }
             if (input.action === 'batch') return {ok:true, profile:auth.profile, data: await batch(input.requests, view, auth)};
+            if (input.action === 'download') {
+              return {ok: true, profile: auth.profile, data: await download(input.download, auth)};
+            }
             if (input.action !== 'request') fail('INVALID_INPUT', 'Unsupported bridge operation.');
             return {ok:true, profile:auth.profile, data: await perform(input.request, view, auth)};
         } catch (error) {

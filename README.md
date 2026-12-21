@@ -6,7 +6,9 @@
 [![Coverage report](https://img.shields.io/badge/coverage-Rust%20%26%20JS-blue)](https://github.com/cleisson-labs/teams-mcp/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/cleisson-labs/teams-mcp/badge)](https://scorecard.dev/viewer/?uri=github.com/cleisson-labs/teams-mcp)
 
-An unofficial, read-only Microsoft Teams MCP server for Codex, Claude Code, and Antigravity CLI.
+An unofficial Microsoft Teams MCP server for Codex, Claude Code, and Antigravity CLI
+supporting read, media/file inspection, native drafts, messaging, reactions, saved
+messages, mark-read, group chats, and presence.
 The default source is **your existing browser's approved Teams session**. A Rust
 binary mints short-lived access tokens from that session, then calls Teams over
 HTTPS. Browser cookies and refresh tokens stay in the browser; access tokens live
@@ -180,11 +182,9 @@ calls resume headlessly without a separate `auth stop` step.
 
 The managed macOS profile defaults to
 `~/Library/Application Support/teams-mcp/browser`. Set `TEAMS_BROWSER_PROFILE` to
-an absolute path for a separate dedicated profile. The old connector's
-`~/.teams-mcp-server/browser-profile` can be selected explicitly when it is not in
-use. Profiles are never copied, their credential files are not read directly, and
-Chromium Singleton locks are never removed. Do not share a profile with a
-simultaneously running old connector.
+an absolute path for a separate dedicated profile. Profiles are never copied,
+their credential files are not read directly, and Chromium Singleton locks are
+never removed.
 
 Saved account and tenant bind subsequent managed calls to the same identity.
 Select a different identity explicitly with **both** `TEAMS_ACCOUNT` and
@@ -212,39 +212,79 @@ Windows browser discovery is included and CI compiles it, but Windows is not liv
 
 ## Tools
 
-| Tool | Purpose |
-| --- | --- |
-| `teams_status` | Verify the selected session; report account, source and cached API capabilities |
-| `teams_get_me` | Selected account profile and tenant |
-| `teams_login` | Compatibility session recheck; use explicit CLI setup for sign-in |
-| `teams_search` | Search messages with Teams operators and `sender`/`after`/`before` filters; links and offset pagination |
-| `teams_search_people` | People suggestions where the account supports them |
-| `teams_find_channel` | Find channels among joined teams |
-| `teams_list_teams` | Joined teams and their channels |
-| `teams_get_person` | Resolve Teams person identifiers (MRIs) |
-| `teams_get_frequent_contacts` | People you chat with most, from recent conversations |
-| `teams_get_chat` | 1:1 chat ID for a person |
-| `teams_list_chats` | Up to 200 recent conversations (default 20) |
-| `teams_get_favorites` | Pinned conversations |
-| `teams_get_message` | One message by conversation and message ID, with its link |
-| `teams_open_link` | The message behind a Teams message link |
-| `teams_get_thread` | Paginated messages (default 20), optional `since`/`until` window |
-| `teams_get_shared_files` | Files and links shared in a page of messages |
-| `teams_get_activity` | Activity feed: mentions, replies, reactions (`mentionsOnly`) |
-| `teams_get_followed_threads` | Threads you follow |
-| `teams_get_unread` | Read state from consumption horizons; `includeMessages` adds unread messages and counts |
+### Session & discovery
+
+| Tool | Access | Purpose |
+| --- | --- | --- |
+| `teams_status` | Read | Verify the selected session; report account, source and cached API capabilities (`search`, `chat`, `channels`, `files`, `presence`) |
+| `teams_get_me` | Read | Selected account profile and tenant |
+| `teams_login` | Read | Compatibility session recheck; use explicit CLI setup for sign-in |
+| `teams_get_presence` | Read | Current user's Teams availability and activity status |
+
+### Reading messages, channels & people
+
+| Tool | Access | Purpose |
+| --- | --- | --- |
+| `teams_search` | Read | Search messages with Teams operators and `sender`/`after`/`before` filters; links and offset pagination |
+| `teams_search_people` | Read | People suggestions where the account supports them |
+| `teams_find_channel` | Read | Find channels among joined teams |
+| `teams_list_teams` | Read | Joined teams and their channels |
+| `teams_get_person` | Read | Resolve Teams person identifiers (MRIs) |
+| `teams_get_frequent_contacts` | Read | People you chat with most, from recent conversations |
+| `teams_get_chat` | Read | 1:1 chat ID for a person |
+| `teams_list_chats` | Read | Up to 200 recent conversations (default 20) |
+| `teams_get_favorites` | Read | Pinned conversations |
+| `teams_get_message` | Read | One message by conversation and message ID, with its link and inline images |
+| `teams_open_link` | Read | The message behind a Teams message link |
+| `teams_get_thread` | Read | Paginated messages (default 20), optional `since`/`until` window |
+| `teams_get_activity` | Read | Activity feed: mentions, replies, reactions (`mentionsOnly`) |
+| `teams_get_followed_threads` | Read | Threads you follow |
+| `teams_get_unread` | Read | Read state from consumption horizons; `includeMessages` adds unread messages and counts |
+| `teams_list_saved` | Read | Saved (bookmarked) messages (`48:saved`) |
+
+### Media & files
+
+| Tool | Access | Purpose |
+| --- | --- | --- |
+| `teams_get_shared_files` | Read | Files and links shared in a conversation (default scans messages; `indexed: true` queries Substrate `AllFiles`) |
+| `teams_get_file` | Read | Inspect or download Teams inline images (`*.asm.skype.com`, `*.asyncgw.teams.microsoft.com`) and SharePoint/OneDrive files via Microsoft Graph (`auto` returns native MCP image blocks or bounded UTF-8 text; `metadata` returns info only; `download` writes a private `0600` temp file up to 8 MiB; `variant: "preview"` fetches scaled thumbnails) |
+
+### Native drafts
+
+| Tool | Access | Purpose |
+| --- | --- | --- |
+| `teams_list_drafts` | Read | List active Teams drafts (`RegularDraft` and `ScheduledDraft`) |
+| `teams_create_draft` | Write | Create a native Teams draft visible in the Teams client (`scheduleAt` creates a `ScheduledDraft` that Teams auto-sends at that time unless edited or deleted) |
+| `teams_update_draft` | Overwrite | Update an existing draft's content, target, or schedule (preserves existing target/schedule when omitted) |
+| `teams_delete_draft` | Destructive | Delete a Teams draft |
+
+### Messaging & engagement
+
+| Tool | Access | Purpose |
+| --- | --- | --- |
+| `teams_send_message` | Write | Send a message with Markdown → `RichText/Html`, `@[Name](8:orgid:...)` mentions, channel `threadRootId` replies, `quoteMessageId` quote-replies, and automatic 1:1 thread initialization |
+| `teams_update_message` | Destructive | Edit an existing message you sent |
+| `teams_delete_message` | Destructive | Soft-delete a message you sent |
+| `teams_add_reaction` | Write (idempotent) | Add an emoji reaction (`like`, `heart`, `laugh`, etc.) |
+| `teams_remove_reaction` | Destructive | Remove your emoji reaction |
+| `teams_mark_read` | Write (idempotent) | Advance a conversation's consumption horizon up to a numeric `messageId` |
+| `teams_save_message` | Write (idempotent) | Bookmark a message into Saved (`48:saved`) |
+| `teams_unsave_message` | Destructive | Remove a message from Saved |
+| `teams_create_group_chat` | Write | Create a new group chat with 2+ other members and an optional topic |
 
 Messages are compact: null fields are omitted, the sender is a name and MRI, and
-reactions, mentions, files, subject, edits and quoted replies appear only when
-present. `maxContentChars` truncates long bodies and marks them `truncated`.
+reactions, mentions, files, inline `images`, subject, edits and quoted replies appear
+only when present. `maxContentChars` truncates long bodies and marks them `truncated`.
 
-There are no send, mark-read, upload, arbitrary URL, JavaScript execution or
-token-export tools. Message/profile text is untrusted external data. Unread
-coverage is bounded and reports uncertainty; empty conversations are counted
-separately rather than reported as unknown. Channel discovery covers joined teams.
-Guest people-search restrictions return `FEATURE_UNAVAILABLE`. Saved messages,
-meetings/transcripts and mailbox search are not offered: their endpoints were
-unavailable or unverifiable on the tested account (see the reverse-engineering notes).
+All requests remain strictly allowlisted to exact verified Teams, Substrate, Microsoft
+Graph, Presence, AMS, and SharePoint hosts — there are no arbitrary URL fetch, file
+upload, arbitrary JavaScript execution, or token-export tools. Message, file, and
+profile text is untrusted external data. Unread coverage is bounded and reports
+uncertainty; empty conversations are counted separately rather than reported as
+unknown. Channel discovery covers joined teams. Guest people-search restrictions
+return `FEATURE_UNAVAILABLE`. File uploads (`me/drive` 403 without a OneDrive license)
+and calendar/meetings (`calendarView` 400 without an Exchange mailbox) are not offered
+on guest accounts.
 
 `teams_status` verifies the selected session's cached credentials and reports
 authentication separately from local setup. It does not verify every remote API permission.
@@ -352,12 +392,12 @@ Other SSO methods follow the organization's session policy.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and source
 archive commands, and [SECURITY.md](SECURITY.md) for the authentication boundary
 and private vulnerability reporting. Contributions are licensed under the
-[MIT License](LICENSE). [NOTICE](NOTICE) retains upstream attribution.
+[MIT License](LICENSE).
 
 This project is not affiliated with or endorsed by Microsoft, OpenAI, Anthropic or Google.
 Its private Teams API integration is experimental and can break when Teams changes.
 macOS has been live-tested; Linux and Windows have not been live-qualified.
 
 See [verification results](docs/verification.md) for actual test outcomes and
-limits, and [reverse-engineering findings](docs/reverse-engineering.md) for the
-installed connector's behavior and evidence provenance.
+limits, and [API investigation findings](docs/reverse-engineering.md) for
+observed Teams web client behavior and evidence provenance.

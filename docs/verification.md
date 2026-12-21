@@ -1,5 +1,48 @@
 # Verification record
 
+## Media, files, native drafts, messaging writes, and repository cleanup
+
+2026-12-21, macOS. Added 16 new MCP tools (35 total), multimodal MCP image blocks
+for `teams_get_file`, inline AMS image extraction, Substrate `AllFiles` indexing
+on `teams_get_shared_files`, Markdown → `RichText/Html` rendering with mentions
+and quote-replies, native `RegularDraft` and `ScheduledDraft` CRUD, messaging
+CRUD, reactions, saved messages, mark-read, group chats, and presence.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --check` | Passed. |
+| `cargo test --locked` | Passed: 162 Rust tests (including `tests/media.rs`, `tests/write_and_drafts.rs`, multimodal server orchestration, write-dispatch regression, and 2xx ack handling). |
+| `cargo clippy --locked --all-targets -- -D warnings` | Passed. |
+| `node --test tests/bridge.cjs` | Passed: 33 bridge tests (optional Graph/Presence tokens, allowlisted write/draft/AllFiles/Graph/Presence endpoints, binary download allowlists & 8 MiB cap, 2xx acks). |
+| `python3 -m unittest discover -s tests -p 'test_*.py'` | Passed: 11 tests (including exact `release-files.txt` ↔ `Cargo.toml` parity). |
+| `python3 scripts/package-release.py` | Passed (reproducible source archive). |
+| `cargo build --release --locked` | Passed: **3,291,136 bytes**, SHA-256 `74ecf930ec92b7586152ad9721cec857e006a87ec66eb2dc0d2c510415dc960e`. |
+
+Observed Red failures before their fixes: missing optional `graph`/`presence`
+capabilities and `download` action in `bridge.js`/`lease.rs`; missing `media`,
+`markdown`, `write_ops`, and `normalize::all_files` modules; non-profile write
+operations falling through an old wildcard match in `Operation::requests()`
+instead of unified dispatch; `teams_get_message` omitting
+`view=msnp24Equivalent|supportsMessageProperties` and numeric `edittime`; and
+HTTP 200 non-object ack bodies on `PUT`/`DELETE` returning `INVALID_RESPONSE`.
+
+Controlled live verification on the owner's guest browser session (`lease`
+transport, metadata-only output; all writes/drafts strictly restricted to
+`48:notes` self-chat and deleted afterward):
+
+- `teams_status`: `authenticated: true`, `capabilities: {search, chat, channels, files, presence}` all `true`; `tools/list`: 35 tools.
+- `teams_get_presence`: succeeded (`availability` and `activity` present).
+- `teams_get_shared_files` (`indexed: true`): succeeded via Substrate `AllFiles`.
+- `teams_get_file` (AMS inline image): `auto` returned native MCP `image/png` block (72,111 bytes), `preview` returned `imgo` (9,132 bytes), `download` wrote a mode-`0600` private temp file (deleted after check).
+- `teams_get_file` (SharePoint binary document): `metadata`, `auto`, `preview` (Graph thumbnail → native MCP image block), and `download` (25,113 bytes, mode `0600`, deleted after check) all succeeded.
+- `48:notes` message lifecycle: `teams_send_message` → `teams_update_message` (`edited: true`) → `teams_add_reaction` (`like: 1`) → `teams_remove_reaction` (`like: 0`) → `teams_save_message` / `teams_list_saved` / `teams_unsave_message` → `teams_mark_read` → `teams_delete_message` (`gone: true`); `0` remaining test messages.
+- `48:notes` draft lifecycle: `RegularDraft` (`create` → `update` with auto-resolved target → `delete`, `gone: true`) and `ScheduledDraft` (`create` → `update` preserving schedule → `delete`, `gone: true`); `0` remaining active drafts.
+
+Not live-tested: `teams_create_group_chat` (skipped to avoid contacting other
+people; covered synthetically), Windows/Linux runtime, `TEAMS_TRANSPORT=page`
+live write cycle, and native App mode. `biome` and `clang-format-18` are not
+installed locally and will run in GitHub Actions CI.
+
 ## Authentication recovery and existing-browser default
 
 2026-11-05, macOS. Existing-browser authentication is now the default; lease
@@ -161,8 +204,7 @@ extraction passed `cargo test --locked` (71 tests),
 
 The packaging tests first reproduced missing implementation and unsafe artifact
 acceptance, then passed with the release packager. Independent review verified
-the manifest, archive CRC, source-byte equality, portable examples and upstream
-license attribution. Gitleaks 8.30.1 reported no leaks in the extracted public
+the manifest, archive CRC, source-byte equality and portable examples. Gitleaks 8.30.1 reported no leaks in the extracted public
 source. This is supporting evidence, not a guarantee that a scanner detects every
 kind of sensitive data; signed-in profiles and private evidence are excluded by
 the manifest.

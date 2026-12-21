@@ -25,7 +25,7 @@ SOURCE_SUFFIXES = {
     ".rs", ".js", ".cjs", ".py", ".md", ".json", ".toml", ".lock",
     ".yml", ".yaml", ".txt",
 }
-ROOT_FILES = {".gitignore", "LICENSE", "NOTICE"}
+ROOT_FILES = {".gitignore", "LICENSE"}
 
 
 def validate_entry(entry):

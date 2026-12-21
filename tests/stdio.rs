@@ -78,11 +78,36 @@ async fn disconnected_handshake_with(source: &str, protocol: &str, transport: &s
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     let tools = response["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 35);
     assert!(tools.iter().any(|tool| tool["name"] == "teams_search"));
+    assert!(tools.iter().any(|tool| tool["name"] == "teams_get_file"));
     assert!(
         tools
             .iter()
-            .all(|tool| tool["annotations"]["readOnlyHint"] == true)
+            .any(|tool| tool["name"] == "teams_create_draft")
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool["inputSchema"]["additionalProperties"] == false)
+    );
+    let by_name = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    assert_eq!(by_name("teams_search")["annotations"]["readOnlyHint"], true);
+    assert_eq!(
+        by_name("teams_get_file")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        by_name("teams_list_drafts")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        by_name("teams_send_message")["annotations"]["readOnlyHint"],
+        false
+    );
+    assert_eq!(
+        by_name("teams_delete_draft")["annotations"]["destructiveHint"],
+        true
     );
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"teams_get_me\",\"arguments\":{}}}\n").await.unwrap();
     let line = timeout(Duration::from_secs(3), output.next_line())

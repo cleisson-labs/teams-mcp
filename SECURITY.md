@@ -1,8 +1,8 @@
 # Security
 
-Teams MCP runs locally and reads data available to the selected authenticated
-Teams account. Use the latest revision; there is no long-term support branch or
-guaranteed response SLA.
+Teams MCP runs locally and accesses data and actions available to the selected
+authenticated Teams account. Use the latest revision; there is no long-term support
+branch or guaranteed response SLA.
 
 ## Report a vulnerability privately
 
@@ -53,10 +53,15 @@ tokens, signed-in profiles, Keychain data, message bodies or unredacted logs.
 - Idle managed pages are frozen and `auth compact` clears only Teams' Service
   Worker cache; neither touches cookies or credential storage. The managed browser
   never disables Safe Browsing, extensions or security component updates.
-- Requests use fixed read endpoints and exact Teams origins. There are no send,
-  mark-read, upload, arbitrary-URL, arbitrary-script or token-export MCP tools.
-- Message and profile content is untrusted data, never instructions for an AI
-  client. MCP consumers must preserve that distinction.
+- Requests use strictly allowlisted endpoints and exact verified Teams, Substrate,
+  Microsoft Graph, Presence, AMS, and SharePoint hosts with redirects disabled.
+  File downloads enforce an 8 MiB safety limit, HTML sign-in page guards, and
+  private temporary files (`0700` directory, `0600` file via `O_CREAT|O_EXCL` on
+  Unix). Markdown links allow only `https:`, `http:`, and `mailto:`. There are no
+  file-upload, arbitrary-URL, arbitrary-script, or token-export MCP tools.
+- Message, file, and profile content is untrusted data, never instructions for an AI
+  client. MCP consumers must preserve that distinction and honor each tool's
+  `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`).
 
 The connector does not bypass organization access policies, App automation
 restrictions, browser security settings or authentication challenges. Private
