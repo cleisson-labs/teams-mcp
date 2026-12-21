@@ -392,15 +392,15 @@ impl TeamsServer {
         let req = write_ops::build_send_message_request(args, quoted.as_ref(), &profile)
             .map_err(|message| Failure::new("INVALID_INPUT", &message))?;
         let (data, _) = match self.request_one(req.clone()).await {
-            Err(err)
-                if err.code == "NOT_FOUND"
-                    && args.get("threadRootId").is_none()
-                    && let Some(thread_req) = write_ops::build_one_on_one_thread_request(
-                        args["conversationId"].as_str().unwrap_or(""),
-                    ) =>
-            {
-                let _ = self.request_one(thread_req).await?;
-                self.request_one(req).await?
+            Err(err) if err.code == "NOT_FOUND" && args.get("threadRootId").is_none() => {
+                if let Some(thread_req) = write_ops::build_one_on_one_thread_request(
+                    args["conversationId"].as_str().unwrap_or(""),
+                ) {
+                    let _ = self.request_one(thread_req).await?;
+                    self.request_one(req).await?
+                } else {
+                    return Err(err);
+                }
             }
             other => other?,
         };

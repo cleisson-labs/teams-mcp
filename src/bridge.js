@@ -74,21 +74,32 @@
             const tokenPattern =
                 /\.Token\.HTTPS:\/\/(?:API\.SPACES\.SKYPE\.COM|CHATSVCAGG\.TEAMS\.MICROSOFT\.COM|SUBSTRATE\.OFFICE\.COM|OUTLOOK\.OFFICE\.COM|GRAPH\.MICROSOFT\.COM|PRESENCE\.TEAMS\.MICROSOFT\.COM)/;
             for (const name of view.keys.filter(k => tokenPattern.test(k))) {
-                try {
-                    const raw = view.read(name);
-                    const item = parse(raw)?.item;
-                    let secret = item?.token;
-                    if (!secret && key && item?.encryptedToken && item.iv) {
-                        const id = `teams\u0000${exported}\u0000${name}\u0000${raw}`;
-                        secret = decryptCache.has(id) ? decryptCache.get(id)
-                            : remember(decryptCache, id, new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-CBC', iv:decode(item.iv)}, key, decode(item.encryptedToken))));
-                    }
-                    if (!secret) continue;
-                    const claims = payload(secret);
-                    const entry = {credentialType:'AccessToken', tokenType:'Bearer', secret, expiresOn:claims.exp,
-                        target:`${name.split('.Token.')[1].toLowerCase()}/${claims.scp || ''}`};
-                    if (valid(entry)) entries.push(entry);
-                } catch { /* Stale encrypted entries stay owned by Teams; never alter its cache. */ }
+              try {
+                const raw = view.read(name);
+                const item = parse(raw)?.item;
+                let secret = item?.token;
+                if (!secret && key && item?.encryptedToken && item.iv) {
+                  const id = `teams\u0000${exported}\u0000${name}\u0000${raw}`;
+                  secret = decryptCache.has(id) ?
+                      decryptCache.get(id) :
+                      remember(
+                          decryptCache, id,
+                          new TextDecoder().decode(await crypto.subtle.decrypt(
+                              {name: 'AES-CBC', iv: decode(item.iv)}, key,
+                              decode(item.encryptedToken))));
+                }
+                if (!secret) continue;
+                const claims = payload(secret);
+                const entry = {
+                  credentialType: 'AccessToken',
+                  tokenType: 'Bearer',
+                  secret,
+                  expiresOn: claims.exp,
+                  target: `${name.split('.Token.')[1].toLowerCase()}/${claims.scp || ''}`
+                };
+                if (valid(entry)) entries.push(entry);
+              } catch { /* Stale encrypted entries stay owned by Teams; never alter its cache. */
+              }
             }
             return entries;
         }
@@ -142,17 +153,15 @@
                   (_entry, p) => p.aud === 'https://graph.microsoft.com' ||
                       p.aud === '00000003-0000-0000-c000-000000000000'),
               presence: find(
-                  (_entry, p) => typeof p.aud === 'string' &&
-                      p.aud.startsWith('https://presence.teams.microsoft.com'))
+                  (_entry, p) => p.aud === 'https://presence.teams.microsoft.com' ||
+                      p.aud === 'https://presence.teams.microsoft.com/')
             };
         }
 
-        const safeSegment = value =>
-            typeof value === 'string' && value.length > 0 && value !== '.' && value !== '..' &&
-            !/[/?#\\]/.test(value);
-        const exactQuery = (query, key, val) =>
-            Array.isArray(query) && query.length === 1 && query[0]?.[0] === key &&
-            query[0]?.[1] === val;
+        const safeSegment = value => typeof value === 'string' && value.length > 0 &&
+            value !== '.' && value !== '..' && !/[/?#\\]/.test(value);
+        const exactQuery = (query, key, val) => Array.isArray(query) && query.length === 1 &&
+            query[0]?.[0] === key && query[0]?.[1] === val;
         const allFilesPath =
             /^\/AllFiles\/api\/users\('OID(?::|%3A)[0-9a-fA-F-]{36}(?:@|%40)[0-9a-fA-F-]{36}'\)\/AllShared$/;
         const graphSharePath = /^\/v1\.0\/shares\/u![A-Za-z0-9_-]+\/driveItem(?:\/thumbnails)?$/;
@@ -304,19 +313,18 @@
                         'Teams people search is unavailable for this guest account. Use a known person ID or search in the Teams interface.');
                   }
                 }
-                const code = response.status === 401 ? 'AUTH_EXPIRED'
-                    : response.status === 403        ? 'ACCESS_DENIED'
-                    : response.status === 404        ? 'NOT_FOUND'
-                    : response.status === 429        ? 'RATE_LIMITED'
-                                                     : 'API_ERROR';
+                const code = response.status === 401 ? 'AUTH_EXPIRED' :
+                    response.status === 403          ? 'ACCESS_DENIED' :
+                    response.status === 404          ? 'NOT_FOUND' :
+                    response.status === 429          ? 'RATE_LIMITED' :
+                                                       'API_ERROR';
                 fail(code, `Teams returned HTTP ${response.status}. ${response.status === 401 ? 'Use the open Teams page to renew the session.' : 'Retry later or check access in Teams.'}`);
             }
             const text = await responseText(response);
             const parsed = parse(text);
             const isObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed);
-            const allowAck = response.status === 204 ||
-                options.method === 'PUT' || options.method === 'DELETE' ||
-                (options.method === 'POST' && !text.trim());
+            const allowAck = response.status === 204 || options.method === 'PUT' ||
+                options.method === 'DELETE' || (options.method === 'POST' && !text.trim());
             const result = isObject ? parsed : allowAck ? {} : null;
             if (!result) {
               fail('INVALID_RESPONSE', 'Teams returned an unsupported response.');
@@ -411,11 +419,11 @@
                 if (skypeCache.get(key) === used) skypeCache.delete(key);
                 return send(false);
               }
-              const code = response.status === 401 ? 'AUTH_EXPIRED'
-                  : response.status === 403        ? 'ACCESS_DENIED'
-                  : response.status === 404        ? 'NOT_FOUND'
-                  : response.status === 429        ? 'RATE_LIMITED'
-                                                   : 'API_ERROR';
+              const code = response.status === 401 ? 'AUTH_EXPIRED' :
+                  response.status === 403          ? 'ACCESS_DENIED' :
+                  response.status === 404          ? 'NOT_FOUND' :
+                  response.status === 429          ? 'RATE_LIMITED' :
+                                                     'API_ERROR';
               fail(code, `Teams file download returned HTTP ${response.status}.`);
             }
             const bytes = await responseBytes(response, 8 * 1024 * 1024);
@@ -472,11 +480,11 @@
 
         async function perform(request, view, auth) {
             const url = await endpoint(request, view, auth);
-            const bearer = request.service === 'substrate' ? auth.search
-                : request.service === 'csa'                ? auth.csa
-                : request.service === 'graph'              ? auth.graph
-                : request.service === 'presence'           ? auth.presence
-                                                           : auth.spaces;
+            const bearer = request.service === 'substrate' ? auth.search :
+                request.service === 'csa'                  ? auth.csa :
+                request.service === 'graph'                ? auth.graph :
+                request.service === 'presence'             ? auth.presence :
+                                                             auth.spaces;
             if (!bearer) {
               if (request.service === 'graph') {
                 fail(
@@ -492,13 +500,13 @@
                   'AUTH_REQUIRED',
                   'The open Teams session is missing an access token for this operation. Use Teams and retry.');
             }
-            const needsSkype =
-                request.service === 'chat' || request.service === 'csa' ||
+            const needsSkype = request.service === 'chat' || request.service === 'csa' ||
                 request.service === 'profile';
             let body = request.body;
             if (request.service === 'substrate' && request.method === 'POST') {
-                body = {...body, cvid:crypto.randomUUID(), logicalId:crypto.randomUUID()};
-                if (request.path === '/searchservice/api/v2/query') body.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+              body = {...body, cvid: crypto.randomUUID(), logicalId: crypto.randomUUID()};
+              if (request.path === '/searchservice/api/v2/query')
+                body.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
             }
             if (request.service === 'chat' &&
                 (request.method === 'POST' || request.method === 'PUT') &&
@@ -509,8 +517,8 @@
                 ...body,
                 message: {
                   ...body.message,
-                  conversationLink:
-                      `${chatRoot}/v1/users/ME/conversations/${encodeURIComponent(body.innerThreadId)}`
+                  conversationLink: `${chatRoot}/v1/users/ME/conversations/${
+                      encodeURIComponent(body.innerThreadId)}`
                 }
               };
             }
@@ -567,17 +575,17 @@
             const auth = selectAccount(tokens, view);
             selectedProfile = auth.profile;
             if (input.action === 'status' || input.action === 'profile') {
-                return {
-                  ok: true,
-                  profile: auth.profile,
-                  capabilities: {
-                    search: !!auth.search,
-                    chat: !!auth.spaces,
-                    channels: !!auth.csa && !!auth.spaces,
-                    files: !!auth.graph,
-                    presence: !!auth.presence
-                  }
-                };
+              return {
+                ok: true,
+                profile: auth.profile,
+                capabilities: {
+                  search: !!auth.search,
+                  chat: !!auth.spaces,
+                  channels: !!auth.csa && !!auth.spaces,
+                  files: !!auth.graph,
+                  presence: !!auth.presence
+                }
+              };
             }
             if (input.action === 'lease') {
                 // Lease transport only: the selected account's short-lived access tokens and
