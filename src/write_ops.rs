@@ -433,7 +433,7 @@ pub fn normalize_drafts(response: &Value, profile: &Value, limit: usize) -> Resu
             "threadRootId": thread_root,
             "content": content,
             "subject": item["properties"]["subject"],
-            "updatedAt": item["originalarrivaltime"].as_str().or_else(|| item["composetime"].as_str()),
+            "updatedAt": draft_updated_at(item),
             "scheduledAt": send_at_iso,
         }));
     }
@@ -521,6 +521,39 @@ fn parse_schedule_ms(raw: Option<&str>) -> Result<Option<i64>, String> {
     Ok(Some(ms))
 }
 
+const MIN_EPOCH_MS: i64 = 946_684_800_000;
+
+fn parse_epoch_ms(value: &Value) -> Option<i64> {
+    let ms = match value {
+        Value::Number(n) => n.as_i64()?,
+        Value::String(s) => s.trim().parse::<i64>().ok()?,
+        _ => return None,
+    };
+    (ms >= MIN_EPOCH_MS).then_some(ms)
+}
+
+fn draft_updated_at(item: &Value) -> Option<String> {
+    if let Some(ms) = parse_epoch_ms(&item["properties"]["edittime"])
+        && let Ok(ts) = jiff::Timestamp::from_millisecond(ms)
+    {
+        return Some(ts.to_string());
+    }
+    let created = item["originalarrivaltime"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| item["composetime"].as_str().filter(|s| !s.is_empty()));
+    let created_ms = created
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .map(jiff::Timestamp::as_millisecond);
+    if let Some(version_ms) = parse_epoch_ms(&item["version"])
+        && created_ms.is_none_or(|base| version_ms > base)
+        && let Ok(ts) = jiff::Timestamp::from_millisecond(version_ms)
+    {
+        return Some(ts.to_string());
+    }
+    created.map(ToOwned::to_owned)
+}
+
 fn build_draft_payload(
     draft_id: Option<&str>,
     existing_client_id: Option<&str>,
@@ -533,7 +566,6 @@ fn build_draft_payload(
     let cid = existing_client_id
         .map(ToOwned::to_owned)
         .unwrap_or_else(client_message_id);
-    let effective_draft_id = draft_id.unwrap_or(cid.as_str());
     let iso_now = now_iso();
     let user_mri = profile["mri"]
         .as_str()
@@ -545,16 +577,19 @@ fn build_draft_payload(
     } else {
         json!(rendered.mentions).to_string()
     };
-    let props = json!({
-        "importance": "",
-        "subject": subject.unwrap_or(""),
-        "title": "",
-        "cards": "[]",
-        "links": "[]",
-        "mentions": mentions_str,
-        "files": "[]",
-        "draftId": effective_draft_id,
-    });
+    let mut props = Map::from_iter([
+        ("importance".into(), json!("")),
+        ("subject".into(), json!(subject.unwrap_or(""))),
+        ("title".into(), json!("")),
+        ("cards".into(), json!("[]")),
+        ("links".into(), json!("[]")),
+        ("mentions".into(), json!(mentions_str)),
+        ("files".into(), json!("[]")),
+    ]);
+    if let Some(id) = draft_id {
+        props.insert("draftId".into(), json!(id));
+    }
+    let props = Value::Object(props);
     if let Some(send_at) = send_at_ms {
         let send_str = send_at.to_string();
         return json!({

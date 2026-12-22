@@ -479,6 +479,148 @@ fn draft_tools_map_notes_thread_handle_regular_and_scheduled_and_filter_tombston
 }
 
 #[test]
+fn draft_create_omits_client_draft_id_while_update_sets_server_draft_id() {
+    let oid = "11111111-1111-1111-1111-111111111111";
+    let profile = json!({
+        "id": oid,
+        "mri": format!("8:orgid:{oid}"),
+        "tenantId": "99999999-9999-9999-9999-999999999999",
+        "displayName": "Test User"
+    });
+
+    // POST (create) must omit properties.draftId so Teams Web assigns the server ID on sync.
+    let create_reg = Operation::parse(
+        "teams_create_draft",
+        json!({"conversationId": "19:group@thread.v2", "content": "Hello"}),
+    )
+    .unwrap();
+    let reg_body = create_reg.requests_with_profile(&profile)[0]
+        .body
+        .clone()
+        .unwrap();
+    assert!(
+        reg_body["message"]["properties"].get("draftId").is_none(),
+        "POST RegularDraft must not set properties.draftId to a clientmessageid: {}",
+        reg_body["message"]["properties"]
+    );
+
+    let create_sch = Operation::parse(
+        "teams_create_draft",
+        json!({
+            "conversationId": "19:group@thread.v2",
+            "content": "Scheduled hello",
+            "scheduleAt": "2030-01-15T14:30:00Z"
+        }),
+    )
+    .unwrap();
+    let sch_body = create_sch.requests_with_profile(&profile)[0]
+        .body
+        .clone()
+        .unwrap();
+    assert!(
+        sch_body["message"]["properties"].get("draftId").is_none(),
+        "POST ScheduledDraft must not set properties.draftId to a clientmessageid: {}",
+        sch_body["message"]["properties"]
+    );
+
+    // PUT (update) must still include the real server draftId in properties.draftId.
+    let update_reg = build_draft_update_from_existing(
+        "1797953142141",
+        "Updated",
+        Some("19:group@thread.v2"),
+        None,
+        ContentFormat::Html,
+        None,
+        None,
+        None,
+        &profile,
+    )
+    .unwrap();
+    assert_eq!(
+        update_reg.body.unwrap()["message"]["properties"]["draftId"],
+        "1797953142141"
+    );
+}
+
+#[test]
+fn draft_list_prefers_edittime_or_newer_version_for_updated_at() {
+    let oid = "11111111-1111-1111-1111-111111111111";
+    let profile = json!({
+        "id": oid,
+        "mri": format!("8:orgid:{oid}"),
+        "tenantId": "99999999-9999-9999-9999-999999999999",
+        "displayName": "Test User"
+    });
+
+    // normalize_drafts must reflect edits from properties.edittime (string/number) or newer version.
+    let list = Operation::parse("teams_list_drafts", json!({})).unwrap();
+    let listed = list
+        .finish(
+            vec![json!({
+                "drafts": [
+                    {
+                        "id": "1797953142141",
+                        "draftType": "RegularDraft",
+                        "innerThreadId": "19:group@thread.v2",
+                        "messagetype": "RichText/Html",
+                        "content": "<p>Edited with string edittime</p>",
+                        "originalarrivaltime": "2026-12-22T15:25:42.1410000Z",
+                        "version": "1797953485320",
+                        "properties": { "edittime": "1797953485020" }
+                    },
+                    {
+                        "id": "1797953142142",
+                        "draftType": "RegularDraft",
+                        "innerThreadId": "19:group@thread.v2",
+                        "messagetype": "RichText/Html",
+                        "content": "<p>Edited with numeric edittime</p>",
+                        "originalarrivaltime": "2026-12-22T15:25:42.1410000Z",
+                        "properties": { "edittime": 1797953485020u64 }
+                    },
+                    {
+                        "id": "1797953142143",
+                        "draftType": "RegularDraft",
+                        "innerThreadId": "19:group@thread.v2",
+                        "messagetype": "RichText/Html",
+                        "content": "<p>Edited with version only</p>",
+                        "originalarrivaltime": "2026-12-22T15:25:42.1410000Z",
+                        "version": "1797953485020",
+                        "properties": {}
+                    },
+                    {
+                        "id": "1797953142144",
+                        "draftType": "RegularDraft",
+                        "innerThreadId": "19:group@thread.v2",
+                        "messagetype": "Text",
+                        "content": "Unedited with zero version",
+                        "originalarrivaltime": "2026-12-22T15:25:42.1410000Z",
+                        "version": "0",
+                        "properties": { "edittime": "0" }
+                    },
+                    {
+                        "id": "1797953142145",
+                        "draftType": "RegularDraft",
+                        "innerThreadId": "19:group@thread.v2",
+                        "messagetype": "Text",
+                        "content": "Version-only timestamp",
+                        "version": 1797953485020u64,
+                        "properties": {}
+                    }
+                ]
+            })],
+            &profile,
+        )
+        .unwrap();
+    let drafts = listed["drafts"].as_array().unwrap();
+    assert_eq!(drafts.len(), 5);
+    assert_eq!(drafts[0]["updatedAt"], "2026-12-22T15:31:25.02Z");
+    assert_eq!(drafts[1]["updatedAt"], "2026-12-22T15:31:25.02Z");
+    assert_eq!(drafts[2]["updatedAt"], "2026-12-22T15:31:25.02Z");
+    assert_eq!(drafts[3]["updatedAt"], "2026-12-22T15:25:42.1410000Z");
+    assert_eq!(drafts[4]["updatedAt"], "2026-12-22T15:31:25.02Z");
+}
+
+#[test]
 fn indexed_shared_files_builds_substrate_allfiles_request() {
     let profile = json!({
         "id": "11111111-1111-1111-1111-111111111111",
